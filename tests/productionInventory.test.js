@@ -258,3 +258,23 @@ test('quantity-only rows combine within a batch while preserving SKU, mixed cart
   assert.equal(state.batches[1].rows[0].quantity, 100)
   assert.equal(state.batches[0].rows[0].quantity, 750)
 })
+
+test('duplicate detection compares SKU totals across legacy packing and quantity-only formats', () => {
+  let state = act(emptyProductionState(), { action: 'import', reference: 'OLD-BOXES', rows: [{ carton: 'BOX', style: 'A', color: 'Black', size: 'M', boxes: 15, 'units per box': 50 }] })
+  const body = { action: 'import', reference: 'NEW-UNITS', rows: [{ style: 'A', color: 'Black', size: 'M', quantity: 750 }] }
+  assert.throws(() => act(state, body), /相同生产明细/)
+  state.batches[0].fingerprint = 'legacy-format-stored-fingerprint'
+  assert.throws(() => act(state, body), /相同生产明细/)
+  state = act(state, { ...body, confirmDuplicate: true })
+  assert.equal(state.batches.length, 2)
+})
+
+test('backdated movements and undo cannot borrow quantities from later days', () => {
+  let state = act(emptyProductionState(), { action: 'import', reference: 'DATE', date: '2026-11-20', rows: [{ style: 'A', color: 'Black', size: 'S', quantity: 100 }] }, 'date-batch')
+  state = act(state, { action: 'ship', reference: 'LATER', date: '2026-11-22', lines: [{ lotId: 'date-batch:0', quantity: 50 }] }, 'later-ship')
+  state = act(state, { action: 'adjust', date: '2026-11-23', lotId: 'date-batch:0', quantity: 50, reason: '盘点补记' }, 'later-adjust')
+  assert.throws(() => act(state, { action: 'ship', reference: 'EARLY', date: '2026-11-21', lines: [{ lotId: 'date-batch:0', quantity: 80 }] }), /业务日期/)
+  state = act(state, { action: 'adjust', date: '2026-11-21', lotId: 'date-batch:0', quantity: 50, reason: '早期补记' }, 'early-adjust')
+  state = act(state, { action: 'ship', reference: 'EARLY', date: '2026-11-21', lines: [{ lotId: 'date-batch:0', quantity: 80 }] })
+  assert.throws(() => act(state, { action: 'void', targetType: 'adjustments', targetId: 'early-adjust', reason: '撤销' }), /业务日期/)
+})

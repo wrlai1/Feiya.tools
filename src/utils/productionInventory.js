@@ -4,7 +4,11 @@ const norm = value => text(value).toUpperCase()
 export const productionSku = row => JSON.stringify([norm(row.style), norm(row.color), norm(row.size).replace(/^([1-5])XL$/, '$1X')])
 export const emptyProductionState = () => ({ batches: [], shipments: [], receipts: [], adjustments: [], mappings: {}, mappingHistory: [], catalogResolutions: {}, catalogReviews: [], corrections: [] })
 export const productionDay = (now = new Date()) => new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York', year: 'numeric', month: '2-digit', day: '2-digit' }).format(now)
-export const productionFingerprint = rows => JSON.stringify(rows.map(r => [productionSku(r), norm(r.carton), r.quantity]).sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b))))
+export const productionFingerprint = rows => {
+  const quantities = new Map()
+  for (const row of rows) { const key = productionSku(row); quantities.set(key, (quantities.get(key) || 0) + row.quantity) }
+  return JSON.stringify([...quantities].sort(([a], [b]) => a.localeCompare(b)))
+}
 export const catalogSignature = rows => JSON.stringify(rows.map(row => [Number(row.id), row.style, row.color, row.size]).sort((a, b) => a[0] - b[0]))
 export function productionCatalogGroups(inventory, resolutions = {}) {
   const groups = new Map(), styles = new Map(), colors = new Map()
@@ -147,6 +151,20 @@ export function pendingShipment(state, shipment) {
     return { ...line, received, lost, pending: line.quantity - received - lost }
   })
 }
+function validateProductionTimeline(state, ids) {
+  const selected = new Set(ids)
+  for (const batch of state.batches.filter(b => !b.voided)) for (const lot of batch.rows.filter(l => selected.has(l.id))) {
+    const days = new Map([[batch.date, lot.quantity]])
+    const add = (date, quantity) => days.set(date, (days.get(date) || 0) + quantity)
+    for (const adjustment of state.adjustments.filter(a => !a.voided && !a.shipmentId && a.lotId === lot.id)) add(adjustment.date, adjustment.quantity)
+    for (const shipment of state.shipments.filter(s => !s.voided)) for (const line of shipment.lines.filter(l => l.lotId === lot.id)) add(shipment.date, -line.quantity)
+    let balance = 0
+    for (const [date, change] of [...days].sort(([a], [b]) => a.localeCompare(b))) {
+      balance += change
+      if (balance < 0 || balance > 2147483647) fail(`业务日期会导致 ${date} 的危地马拉库存超出范围（${lot.style} / ${lot.color} / ${lot.size}），请先核对生产、调整和发货日期`)
+    }
+  }
+}
 export function applyProductionAction(state, body, user, id = crypto.randomUUID(), now = new Date().toISOString(), catalog = null) {
   if (!body || typeof body !== 'object' || Array.isArray(body)) fail('操作格式无效')
   const next = structuredClone(state)
@@ -158,7 +176,7 @@ export function applyProductionAction(state, body, user, id = crypto.randomUUID(
     if (next.batches.some(b => norm(b.reference) === norm(reference))) fail('此生产批次已导入，请勿重复上传')
     const rows = parseProductionRows(body.rows, catalog?.inventory, catalog?.canonical)
     const fingerprint = productionFingerprint(rows)
-    if (next.batches.some(b => !b.voided && b.fingerprint === fingerprint) && body.confirmDuplicate !== true) fail('相同生产明细已导入，请核对原批次；若确为新批次，请勾选确认')
+    if (next.batches.some(b => !b.voided && productionFingerprint(b.rows) === fingerprint) && body.confirmDuplicate !== true) fail('相同生产明细已导入，请核对原批次；若确为新批次，请勾选确认')
     next.batches.push({ ...meta, fingerprint, confirmedDuplicate: body.confirmDuplicate === true, rows: rows.map((row, i) => ({ ...row, id: `${id}:${i}` })) })
   } else if (body.action === 'ship' || body.action === 'receive') {
     const list = body.action === 'ship' ? next.shipments : next.receipts
@@ -232,7 +250,7 @@ export function applyProductionAction(state, body, user, id = crypto.randomUUID(
       if (next.batches.some(b => b.id !== entry.id && norm(b.reference) === norm(reference))) fail('此生产批次单号已使用')
       const rows = parseProductionRows(body.rows, catalog?.inventory, catalog?.canonical)
       const fingerprint = productionFingerprint(rows)
-      if (next.batches.some(b => b.id !== entry.id && !b.voided && b.fingerprint === fingerprint) && body.confirmDuplicate !== true) fail('相同生产明细已导入，请核对或确认独立批次')
+      if (next.batches.some(b => b.id !== entry.id && !b.voided && productionFingerprint(b.rows) === fingerprint) && body.confirmDuplicate !== true) fail('相同生产明细已导入，请核对或确认独立批次')
       Object.assign(entry, { reference, date: meta.date, fingerprint, rows: rows.map((row, i) => ({ ...row, id: `${id}:${i}` })), editedAt: now, editedBy: user })
     } else if (restoring) {
       if (next.batches.some(b => b.id !== entry.id && !b.voided && productionFingerprint(b.rows) === productionFingerprint(entry.rows))) fail('已有相同明细的有效批次，请先核对并处理重复批次，再恢复')
@@ -263,6 +281,12 @@ export function applyProductionAction(state, body, user, id = crypto.randomUUID(
     next.mappingHistory = [...(next.mappingHistory || []), { ...meta, sku: body.sku, previous: next.mappings[body.sku] || null, previousMappings, sourceKeys, target: body.target }]
     for (const key of sourceKeys) next.mappings[key] = { id: body.target.id, style: body.target.style, color: body.target.color, size: body.target.size, at: now, by: user }
   } else fail('不支持的操作')
+  const original = body.action === 'void' ? (state[body.targetType] || []).find(e => e.id === body.targetId) : null
+  const affected = body.action === 'ship' ? next.shipments.at(-1).lines.map(l => l.lotId)
+    : body.action === 'adjust' ? [body.lotId]
+    : original && body.targetType === 'adjustments' ? [original.lotId]
+    : original && body.targetType === 'shipments' ? original.lines.map(l => l.lotId) : []
+  if (affected.length) validateProductionTimeline(next, affected)
   return next
 }
 

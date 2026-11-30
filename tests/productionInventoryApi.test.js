@@ -354,6 +354,40 @@ test('production API connects confirmed receipts to stock atomically', async t =
       await post({ action: 'void', targetType: 'shipments', targetId: shipment.id, reason: '核对撤销' })
       data = await get(); assert.equal(data.report.flatMap(r => r.lots).find(l => l.id === lot.id).guatemala, 750)
     })
+
+    await t.test('received goods cannot be remapped to another SKU, including undoing a mapping', async () => {
+      await db.exec("INSERT INTO inventory_balance(style,color,size,quantity) VALUES('AUDIT-MAP','Black','M',0),('AUDIT-MAP','Blue','M',0)")
+      await post({ action: 'import', reference: 'P-AUDIT-MAP', rows: [{ style: 'AUDIT-MAP', color: 'Black', size: 'M', quantity: 17 }] })
+      let data = await get(); const lot = data.state.batches.at(-1).rows[0], blue = data.inventory.find(s => s.style === 'AUDIT-MAP' && s.color === 'Blue'), sku = data.report.find(r => r.style === 'AUDIT-MAP').key
+      await post({ action: 'ship', reference: 'S-AUDIT-MAP', lines: [{ lotId: lot.id, quantity: 5 }] })
+      const shipment = (await get()).state.shipments.at(-1)
+      await post({ action: 'receive', reference: 'R-AUDIT-MAP', shipmentId: shipment.id, lines: [{ lotId: lot.id, quantity: 5 }] })
+      const receipt = (await get()).state.receipts.at(-1)
+      data = await get(); const balances = await balance()
+      const map = { action: 'map', sku, targetId: blue.id, reason: '核对', confirmRemap: true }
+      let response = await call({ ...map, expectedRevision: data.revision })
+      assert.equal(response.code, 400); assert.match(response.body.error, /已有收货入库/)
+      assert.deepEqual((await get()).state, data.state); assert.deepEqual(await balance(), balances)
+      await post({ action: 'void', targetType: 'receipts', targetId: receipt.id, reason: '先撤销再更正' })
+      await post(map)
+      const mapping = (await get()).state.mappingHistory.at(-1)
+      await post({ action: 'receive', reference: 'R-AUDIT-REMAPPED', shipmentId: shipment.id, lines: [{ lotId: lot.id, quantity: 5 }] })
+      data = await get()
+      response = await call({ action: 'void', targetType: 'mappingHistory', targetId: mapping.id, reason: '撤销对应', expectedRevision: data.revision })
+      assert.equal(response.code, 400); assert.match(response.body.error, /已有收货入库/)
+      assert.deepEqual((await get()).state, data.state)
+    })
+    await t.test('reviewed duplicates allow mapping only to the designated receiving record', async () => {
+      await db.exec("INSERT INTO inventory_balance(style,color,size,quantity) VALUES('AUDIT-SOURCE','Black','1X',0),('AUDIT-DUP','Black','1X',0),('AUDIT-DUP','Black','1XL',0)")
+      await post({ action: 'import', reference: 'P-AUDIT-DUP', rows: [{ style: 'AUDIT-SOURCE', color: 'Black', size: '1X', quantity: 13 }] })
+      let data = await get(); const group = data.catalogGroups.find(g => g.style === 'AUDIT-DUP'), sku = data.report.find(r => r.style === 'AUDIT-SOURCE').key
+      await post({ action: 'catalog-review', sku: group.key, signature: group.signature, targetId: group.members[0].id, confirmSameSku: true })
+      await post({ action: 'map', sku, targetId: group.members[0].id, reason: '核对指定行', confirmRemap: true })
+      data = await get()
+      assert.equal(data.report.find(r => r.style === 'AUDIT-SOURCE').target.id, group.members[0].id)
+      const response = await call({ action: 'map', sku, targetId: group.members[1].id, reason: '选错行', confirmRemap: true, expectedRevision: data.revision })
+      assert.equal(response.code, 400); assert.deepEqual((await get()).state, data.state)
+    })
   } finally {
     neonConfig.fetchFunction = previousFetch
     if (previousUrl === undefined) delete process.env.DATABASE_URL; else process.env.DATABASE_URL = previousUrl
