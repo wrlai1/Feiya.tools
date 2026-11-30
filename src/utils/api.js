@@ -251,3 +251,14 @@ export function saveWarehouseAlertChange(change, expectedRevision) {
 export function fetchWarehouseSnapshot(key) {
   return request(`${BASE}/inventory-balance?warehouse-alerts=1&snapshot=${encodeURIComponent(key)}`)
 }
+
+
+// Production ledger: independent quantities; confirmed receipts feed live stock.
+export function fetchProductionInventory() {
+  return request(`${BASE}/inventory-balance?action=production`)
+}
+export function saveProductionInventory(body) {
+  return request(`${BASE}/inventory-balance?action=production`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+  })
+}

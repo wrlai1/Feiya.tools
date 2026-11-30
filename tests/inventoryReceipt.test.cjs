@@ -17,7 +17,22 @@ test('receipts atomically increment latest stock, record IN, and prevent duplica
       CREATE TABLE inventory_snapshots(id SERIAL PRIMARY KEY,label TEXT,source_name TEXT,data JSONB,total_rows INT,total_units INT);
       CREATE TABLE inventory_transactions(id SERIAL PRIMARY KEY,transaction_type TEXT,source_file TEXT,source_hash TEXT,applied_units INT,row_count INT,applied_by TEXT,rollback_snapshot_id INT,rolled_back_at TIMESTAMPTZ);
       CREATE TABLE inventory_txn_rows(transaction_id INT,txn_type TEXT,style TEXT,color TEXT,size TEXT,qty INT,source_file TEXT,applied_by TEXT,business_day DATE);`)
-    const sql = (strings, ...values) => ({ query: strings.reduce((s, p, i) => s + (i ? '$' + i : '') + p, ''), values })
+    // Match Neon's composable tagged queries, including optional production CTEs.
+    const sql = (strings, ...values) => {
+      const params = []
+      const query = strings.reduce((query, part, i) => {
+        if (!i) return part
+        const value = values[i - 1]
+        if (value && typeof value.query === 'string') {
+          const offset = params.length
+          params.push(...value.values)
+          return query + value.query.replace(/\$(\d+)/g, (_, n) => '$' + (Number(n) + offset)) + part
+        }
+        params.push(value)
+        return query + '$' + params.length + part
+      }, '')
+      return { query, values: params }
+    }
     sql.transaction = async (build) => db.transaction(async (tx) => {
       const result = []
       for (const stmt of build(sql)) result.push((await tx.query(stmt.query, stmt.values)).rows)

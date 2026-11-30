@@ -1,0 +1,71 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import ExcelJS from 'exceljs'
+import XLSX from 'xlsx'
+import { buildProductionWorkbook } from '../src/utils/productionInventoryExcel.js'
+import { parseProductionRows, applyProductionAction, emptyProductionState, productionReport } from '../src/utils/productionInventory.js'
+
+const inventory = [
+  { id: 1, style: '0055', color: 'Black', size: 'S', quantity: 0 },
+  { id: 2, style: '0055', color: 'Black', size: 'M', quantity: 5 },
+  { id: 3, style: '0055', color: 'Blue / Azul', size: 'L', quantity: 0 },
+  { id: 4, style: 'Other', color: 'White', size: '1X', quantity: 2 },
+]
+test('downloaded workbook roundtrips dependent dropdowns and the complete live inventory catalog', async () => {
+  const workbook = buildProductionWorkbook(ExcelJS, inventory, 10)
+  const buffer = await workbook.xlsx.writeBuffer()
+  const reloaded = new ExcelJS.Workbook()
+  await reloaded.xlsx.load(buffer)
+  const sheet = reloaded.getWorksheet('生产明细')
+  assert.equal(sheet.getCell('B2').dataValidation.type, 'list')
+  assert.equal(sheet.getCell('B2').dataValidation.errorStyle, 'stop')
+  assert.equal(sheet.getCell('B2').dataValidation.formulae[0], 'P_STYLES')
+  assert.match(sheet.getCell('C2').dataValidation.formulae[0], /VLOOKUP\(\$B2,P_STYLE_LOOKUP/)
+  assert.match(sheet.getCell('D2').dataValidation.formulae[0], /LEN\(\$B2\).*LEN\(\$C2\).*P_SIZE_LOOKUP/)
+  assert.match(sheet.getCell('H2').formula, /P_SKU_LOOKUP/)
+  assert.equal(reloaded.getWorksheet('选项数据').state, 'veryHidden')
+  assert.equal(reloaded.getWorksheet('库存目录').rowCount, inventory.length + 1)
+  assert.equal(reloaded.getWorksheet('库存目录').getCell('A2').value, '0055')
+  const names = new Map(reloaded.definedNames.model.map(name => [name.name, name.ranges]))
+  assert.ok(names.has('P_COLORS_1'))
+  assert.ok(names.has('P_SIZES_1'))
+  const options = reloaded.getWorksheet('选项数据')
+  const valuesFor = name => {
+    const range = names.get(name)[0], matches = range.match(/\$A\$(\d+):\$A\$(\d+)/)
+    const from = Number(matches?.[1] || range.match(/\$A\$(\d+)/)[1]), to = Number(matches?.[2] || from)
+    return Array.from({ length: to - from + 1 }, (_, i) => options.getCell(from + i, 1).value)
+  }
+  assert.deepEqual(valuesFor('P_COLORS_1'), ['Black', 'Blue / Azul'])
+  assert.deepEqual(valuesFor('P_SIZES_1'), ['S', 'M'])
+  const book = XLSX.read(buffer, { type: 'buffer' })
+  const blankRows = XLSX.utils.sheet_to_json(book.Sheets['生产明细'], { defval: '' })
+  assert.ok(blankRows.every(row => Object.values(row).every(value => value === '')))
+  assert.throws(() => parseProductionRows(blankRows, inventory), /至少一行生产数量/)
+})
+test('filled mixed-carton workbook uploads using the exact current inventory identities', async () => {
+  const workbook = buildProductionWorkbook(ExcelJS, inventory, 10), sheet = workbook.getWorksheet('生产明细')
+  for (const [r, size, qty] of [[2, 'S', 20], [3, 'M', 30]]) {
+    sheet.getCell(`A${r}`).value = 'MIX1'; sheet.getCell(`B${r}`).value = '0055'
+    sheet.getCell(`C${r}`).value = 'Black'; sheet.getCell(`D${r}`).value = size; sheet.getCell(`G${r}`).value = qty
+  }
+  const buffer = await workbook.xlsx.writeBuffer(), book = XLSX.read(buffer, { type: 'buffer' })
+  const source = XLSX.utils.sheet_to_json(book.Sheets['生产明细'], { defval: '' })
+  const rows = parseProductionRows(source, inventory)
+  assert.deepEqual(rows.map(r => [r.style, r.color, r.size, r.quantity, r.inventoryId]), [['0055', 'Black', 'S', 20, 1], ['0055', 'Black', 'M', 30, 2]])
+  const state = applyProductionAction(emptyProductionState(), { action: 'import', reference: 'P', rows: source }, 'admin', 'batch', undefined, { inventory })
+  assert.ok(productionReport(state, inventory).every(r => r.target))
+})
+test('case differences normalize, invalid or stale combinations cannot create production colors', () => {
+  const row = { style: '0055', color: ' black ', size: 's', quantity: 20 }
+  const normalized = parseProductionRows([row], inventory)[0]
+  assert.equal(normalized.color, 'Black')
+  assert.equal(normalized.size, 'S')
+  const plus = parseProductionRows([{ style: 'Other', color: 'White', size: '1XL', quantity: 1 }], inventory)[0]
+  assert.equal(plus.size, '1X')
+  for (const extra of [{ color: '黑色' }, { color: 'White' }, { size: 'L' }, { inventoryId: 999 }, { inventoryId: 2 }]) {
+    assert.throws(() => parseProductionRows([{ ...row, ...extra }], inventory), /第2行/)
+  }
+  assert.throws(() => parseProductionRows([{ ...row, __rowNum__: 20, color: 'Unknown' }], inventory), /第21行/)
+  assert.throws(() => parseProductionRows([row], [...inventory, { ...inventory[0], id: 9 }]), /多条库存/)
+  assert.throws(() => buildProductionWorkbook(ExcelJS, []), /没有可选SKU/)
+})

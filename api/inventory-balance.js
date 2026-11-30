@@ -32,6 +32,7 @@ import authentication from '../lib/authentication.cjs'
 import inventoryTargetResolution from '../lib/inventoryTargetResolution.cjs'
 import inventoryTransactionSafety from '../lib/inventoryTransactionSafety.cjs'
 import inventoryEmailHandler from '../lib/inventoryEmailApi.js'
+import productionInventoryHandler from '../lib/productionInventoryApi.js'
 import warehouseAlertsHandler from '../lib/warehouseAlertsApi.js'
 import { inventoryRestoreMode, inventoryRestoreUsesQuantities } from '../src/utils/inventoryRestoreMode.js'
 
@@ -444,7 +445,7 @@ export default async function handler(req, res) {
 
     if (!isAdmin) return res.status(403).json({ error: 'Admin access required' })
 
-    const styleAliases = ['rename-style', 'rename-styles', 'rename-colors'].includes(action) ? {} : await canonicalizeStyleRequest(sql, req)
+    const styleAliases = ['rename-style', 'rename-styles', 'rename-colors', 'production'].includes(action) ? {} : await canonicalizeStyleRequest(sql, req)
 
     if (req.method === 'GET' && action === 'sku-audit') {
       const page = Math.max(1, Number.parseInt(req.query.page, 10) || 1)
@@ -455,6 +456,8 @@ export default async function handler(req, res) {
 
     await ensureTables(sql)
     await inventorySkuCorrection.ensureCorrectionTable(sql)
+
+    if (action === 'production') return productionInventoryHandler(sql, req, res, payload)
 
     if (action === 'sku-correction' && ['GET','POST'].includes(req.method)) {
       try {
