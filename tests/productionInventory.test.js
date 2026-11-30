@@ -135,3 +135,81 @@ test('renamed production identities combine history and count current Miami stoc
   assert.equal(report[0].sourceKeys.length, 2)
   assert.equal(state.batches[0].rows[0].style, 'OLD', 'historical production identifiers are preserved')
 })
+
+test('corrections require downstream undo, preserve history, and allow delete/restore', () => {
+  let state = imported(), lotId = state.batches[0].rows[0].id
+  const undo = (targetType, targetId) => ({ action: 'void', targetType, targetId, reason: '测试更正' })
+  state = act(state, { action: 'ship', reference: 'S', lines: [{ lotId, quantity: 100 }] }, 's')
+  state = act(state, { action: 'receive', reference: 'R', shipmentId: 's', lines: [{ lotId, quantity: 50 }] }, 'r')
+  assert.throws(() => act(state, undo('batches', 'batch')), /已有发货/)
+  assert.throws(() => act(state, undo('shipments', 's')), /先撤销.*收货/)
+  state = act(state, undo('receipts', 'r'))
+  assert.equal(pendingShipment(state, state.shipments[0])[0].pending, 100)
+  state = act(state, undo('shipments', 's'))
+  assert.equal(productionLots(state)[0].guatemala, 250)
+  state = act(state, undo('batches', 'batch'))
+  assert.equal(productionLots(state).length, 0)
+  assert.deepEqual(productionReport(state, []), [])
+  assert.equal(state.receipts[0].lines[0].quantity, 50)
+  assert.equal(state.corrections.length, 3)
+  assert.equal(state.corrections[2].before.rows[0].quantity, 250)
+  state = act(state, { action: 'restore-batch', targetId: 'batch', reason: '误删恢复' })
+  assert.equal(productionLots(state)[0].guatemala, 250)
+  assert.throws(() => act(state, undo('receipts', 'r')), /已撤销/)
+  assert.throws(() => act(state, { action: 'receive', reference: 'R2', shipmentId: 's', lines: [{ lotId, quantity: 1 }] }), /不存在/)
+})
+
+test('editing a batch retains before/after versions and validates dependencies and catalog', () => {
+  const initial = imported()
+  const edit = { action: 'edit-batch', targetId: 'batch', reference: 'P002', date: '2026-11-28', reason: '箱内数量写错', rows: [{ carton: 'X', style: 'A', color: 'Black', size: 'S', quantity: 200 }] }
+  assert.throws(() => act(initial, { ...edit, reason: '' }), /原因/)
+  const state = act(initial, edit, 'edit1')
+  assert.equal(productionLots(state)[0].quantity, 200)
+  assert.equal(state.corrections[0].before.rows.length, 2)
+  assert.equal(state.corrections[0].after.rows[0].quantity, 200)
+  assert.equal(initial.batches[0].rows[0].quantity, 250)
+  assert.equal(state.batches[0].rows[0].id, 'edit1:0')
+  const withAdjustment = act(state, { action: 'adjust', lotId: 'edit1:0', quantity: 1, reason: '盘点' })
+  assert.throws(() => act(withAdjustment, edit), /先撤销.*调整/)
+})
+
+test('undoing adjustments cannot invalidate consumed stock or overflow a returned shipment', () => {
+  let state = imported(), lotId = state.batches[0].rows[0].id
+  state = act(state, { action: 'adjust', lotId, quantity: 50, reason: '补记' }, 'a')
+  state = act(state, { action: 'ship', reference: 'S', lines: [{ lotId, quantity: 300 }] }, 's')
+  assert.throws(() => act(state, { action: 'void', targetType: 'adjustments', targetId: 'a', reason: '更正' }), /超出范围/)
+  state = act(state, { action: 'adjust', shipmentId: 's', lotId, quantity: -1, reason: '报损' }, 'loss')
+  assert.throws(() => act(state, { action: 'void', targetType: 'shipments', targetId: 's', reason: '更正' }), /先撤销.*报损/)
+  state = act(state, { action: 'void', targetType: 'adjustments', targetId: 'loss', reason: '找回' })
+  assert.equal(pendingShipment(state, state.shipments[0])[0].pending, 300)
+})
+
+test('mapping and catalog review undo follow reverse order without changing receipts', () => {
+  const sku = JSON.stringify(['A', 'BLACK', 'S'])
+  let state = imported()
+  const map = targetId => ({ action: 'map', sku, target: { id: targetId, style: 'A', color: targetId === 1 ? 'Black' : 'Blue', size: 'S' }, reason: '核对', confirmRemap: true })
+  state = act(state, map(1), 'map1'); state = act(state, map(2), 'map2')
+  const undo = (targetType, targetId) => ({ action: 'void', targetType, targetId, reason: '恢复对应' })
+  assert.throws(() => act(state, undo('mappingHistory', 'map1')), /先撤销/)
+  state = act(state, undo('mappingHistory', 'map2'))
+  assert.equal(state.mappings[sku].id, 1)
+  state = act(state, undo('mappingHistory', 'map1'))
+  assert.equal(state.mappings[sku], undefined)
+  const inventory = [{ id: 1, style: 'A', color: 'Black', size: '1X', quantity: 10 }, { id: 2, style: 'A', color: 'Black', size: '1XL', quantity: 20 }]
+  const group = productionCatalogGroups(inventory)[0]
+  const review = targetId => ({ action: 'catalog-review', sku: group.key, signature: group.signature, targetId, confirmSameSku: true })
+  state = apply(state, review(1), 'admin', 'review1', at, { inventory })
+  state = apply(state, review(2), 'admin', 'review2', at, { inventory })
+  assert.throws(() => act(state, undo('catalogReviews', 'review1')), /先撤销/)
+  state = act(state, undo('catalogReviews', 'review2'))
+  assert.equal(state.catalogResolutions[group.key].targetId, 1)
+  state = act(state, undo('catalogReviews', 'review1'))
+  assert.equal(productionCatalogGroups(inventory, state.catalogResolutions)[0].reviewed, false)
+})
+
+test('restoring a deleted batch cannot silently duplicate an active replacement', () => {
+  let state = imported()
+  state = act(state, { action: 'void', targetType: 'batches', targetId: 'batch', reason: '删除' })
+  state = act(state, { action: 'import', reference: 'REPLACEMENT', rows: state.batches[0].rows })
+  assert.throws(() => act(state, { action: 'restore-batch', targetId: 'batch', reason: '恢复' }), /相同明细/)
+})

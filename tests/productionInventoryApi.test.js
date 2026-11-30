@@ -226,6 +226,93 @@ test('production API connects confirmed receipts to stock atomically', async t =
       data = await get()
       assert.equal(data.state.batches[0].rows[0].style, 'A')
     })
+
+    await t.test('corrections undo only their own stock delta, enforce dependencies and replay once', async () => {
+      await post({ action: 'import', reference: 'P-CORRECT', rows: [{ carton: 'FIX', style: 'RENAMED', color: 'Black', size: 'S', quantity: 100 }] })
+      let data = await get(), batch = data.state.batches.at(-1), lotId = batch.rows[0].id
+      await post({ action: 'ship', reference: 'S-CORRECT', lines: [{ lotId, quantity: 80 }] })
+      const shipment = (await get()).state.shipments.at(-1)
+      await post({ action: 'receive', reference: 'R-CORRECT', shipmentId: shipment.id, lines: [{ lotId, quantity: 30 }] })
+      data = await get()
+      const receipt = data.state.receipts.at(-1), stockId = receipt.lines[0].target.id
+      const undo = { action: 'void', targetType: 'receipts', targetId: receipt.id, reason: '重复收货登记', requestId: crypto.randomUUID() }
+      let response = await call({ expectedRevision: data.revision, action: 'void', targetType: 'shipments', targetId: shipment.id, reason: '错误发货' })
+      assert.equal(response.code, 400); assert.match(response.body.error, /先撤销.*收货/)
+      // Later sales and returns are represented by a current stock of 45, not
+      // the receipt-time snapshot. Undo 30 must preserve the other 15 units.
+      await db.query('UPDATE inventory_balance SET quantity=45 WHERE id=$1', [stockId])
+      const before = await get()
+      await ok({ ...undo, expectedRevision: before.revision })
+      assert.equal((await db.query('SELECT quantity FROM inventory_balance WHERE id=$1', [stockId])).rows[0].quantity, 15)
+      data = await get()
+      assert.equal(data.state.receipts.at(-1).voided.reason, undo.reason)
+      assert.equal(data.report.find(r => r.lots.some(l => l.id === lotId)).transit >= 80, true)
+      assert.equal((await db.query('SELECT rolled_back_at IS NOT NULL AS undone FROM inventory_transactions WHERE source_hash=$1', [receipt.inventoryHash])).rows[0].undone, true)
+      assert.equal(data.warnings.length, before.warnings.length)
+      const replay = await ok({ ...undo, expectedRevision: before.revision })
+      assert.equal(replay.replayed, true)
+      assert.equal((await db.query('SELECT quantity FROM inventory_balance WHERE id=$1', [stockId])).rows[0].quantity, 15)
+      await post({ action: 'void', targetType: 'shipments', targetId: shipment.id, reason: '错误发货' })
+      assert.equal((await get()).report.flatMap(r => r.lots).find(l => l.id === lotId).guatemala, 100)
+      await post({ action: 'edit-batch', targetId: batch.id, reference: 'P-CORRECT-EDITED', rows: [{ carton: 'FIX', style: 'RENAMED', color: 'Black', size: 'S', quantity: 90 }], reason: '生产原数更正' })
+      data = await get(); batch = data.state.batches.at(-1)
+      assert.equal(batch.rows[0].quantity, 90)
+      assert.equal(data.state.corrections.at(-1).before.rows[0].quantity, 100)
+      await post({ action: 'void', targetType: 'batches', targetId: batch.id, reason: '误加批次' })
+      assert.equal((await get()).report.flatMap(r => r.lots).some(l => l.id === batch.rows[0].id), false)
+      await post({ action: 'restore-batch', targetId: batch.id, reason: '误删恢复' })
+      assert.equal((await get()).report.flatMap(r => r.lots).find(l => l.id === batch.rows[0].id).guatemala, 90)
+    })
+    await t.test('receipt undo refuses insufficient stock and atomically rolls back on failure or races', async () => {
+      let data = await get(), batch = data.state.batches.at(-1), lotId = batch.rows[0].id
+      await post({ action: 'ship', reference: 'S-UNDO-GUARDS', lines: [{ lotId, quantity: 20 }] })
+      const shipment = (await get()).state.shipments.at(-1)
+      await post({ action: 'receive', reference: 'R-UNDO-GUARDS', shipmentId: shipment.id, lines: [{ lotId, quantity: 20 }] })
+      data = await get()
+      const receipt = data.state.receipts.at(-1), stockId = receipt.lines[0].target.id
+      const payload = { action: 'void', targetType: 'receipts', targetId: receipt.id, reason: '更正收货', requestId: crypto.randomUUID() }
+      await db.query('UPDATE inventory_balance SET quantity=19 WHERE id=$1', [stockId])
+      let before = await get(), response = await call({ ...payload, expectedRevision: before.revision })
+      assert.equal(response.code, 409); assert.deepEqual((await get()).state, before.state)
+      assert.equal((await db.query('SELECT quantity FROM inventory_balance WHERE id=$1', [stockId])).rows[0].quantity, 19)
+      await db.query('UPDATE inventory_balance SET quantity=25 WHERE id=$1', [stockId])
+      for (const table of ['inventory_balance', 'production_inventory_state']) {
+        await db.exec('CREATE TRIGGER reject_undo BEFORE UPDATE ON ' + table + ' FOR EACH ROW EXECUTE FUNCTION reject_production_stock()')
+        before = await get(); response = await call({ ...payload, expectedRevision: before.revision })
+        assert.equal(response.code, 500, JSON.stringify(response.body))
+        assert.deepEqual((await get()).state, before.state)
+        assert.equal((await db.query('SELECT quantity FROM inventory_balance WHERE id=$1', [stockId])).rows[0].quantity, 25)
+        assert.equal((await db.query('SELECT rolled_back_at FROM inventory_transactions WHERE source_hash=$1', [receipt.inventoryHash])).rows[0].rolled_back_at, null)
+        await db.exec('DROP TRIGGER reject_undo ON ' + table)
+      }
+      before = await get()
+      beforeBatch = () => db.exec("UPDATE production_inventory_state SET revision=revision+1 WHERE key='state'")
+      response = await call({ ...payload, expectedRevision: before.revision })
+      assert.equal(response.code, 409); assert.deepEqual((await get()).state, before.state)
+      before = await get()
+      beforeBatch = () => db.query("UPDATE inventory_balance SET color='UNDO-RACE' WHERE id=$1", [stockId])
+      response = await call({ ...payload, expectedRevision: before.revision })
+      assert.equal(response.code, 409); assert.deepEqual((await get()).state, before.state)
+      await db.query("UPDATE inventory_balance SET color='Black' WHERE id=$1", [stockId])
+      await db.query('UPDATE inventory_transactions SET rolled_back_at=NOW() WHERE source_hash=$1', [receipt.inventoryHash])
+      before = await get(); response = await call({ ...payload, expectedRevision: before.revision })
+      assert.equal(response.code, 409); assert.deepEqual((await get()).state, before.state)
+      assert.equal((await db.query('SELECT quantity FROM inventory_balance WHERE id=$1', [stockId])).rows[0].quantity, 25)
+    })
+
+    await t.test('mixed-SKU undo is all-or-nothing when any one row is insufficient', async () => {
+      await db.exec("INSERT INTO inventory_balance(style,color,size,quantity) VALUES('UNDO-TEST','Black','S',0),('UNDO-TEST','Black','M',0)")
+      await post({ action: 'import', reference: 'P-MIX-UNDO', rows: ['S', 'M'].map(size => ({ carton: 'MIX-UNDO', style: 'UNDO-TEST', color: 'Black', size, quantity: 10 })) })
+      const batch = (await get()).state.batches.at(-1)
+      await post({ action: 'ship', reference: 'S-MIX-UNDO', lines: batch.rows.map(r => ({ lotId: r.id, quantity: 10 })) })
+      const shipment = (await get()).state.shipments.at(-1)
+      await post({ action: 'receive', reference: 'R-MIX-UNDO', shipmentId: shipment.id, lines: batch.rows.map(r => ({ lotId: r.id, quantity: 10 })) })
+      const data = await get(), receipt = data.state.receipts.at(-1)
+      await db.query('UPDATE inventory_balance SET quantity=5 WHERE id=$1', [receipt.lines[1].target.id])
+      const before = await get(), balances = await balance()
+      const r = await call({ action: 'void', targetType: 'receipts', targetId: receipt.id, reason: '混箱核对', expectedRevision: before.revision })
+      assert.equal(r.code, 409); assert.deepEqual(await balance(), balances); assert.deepEqual((await get()).state, before.state)
+    })
   } finally {
     neonConfig.fetchFunction = previousFetch
     if (previousUrl === undefined) delete process.env.DATABASE_URL; else process.env.DATABASE_URL = previousUrl

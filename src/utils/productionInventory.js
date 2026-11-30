@@ -2,7 +2,7 @@
 const text = value => String(value ?? '').trim()
 const norm = value => text(value).toUpperCase()
 export const productionSku = row => JSON.stringify([norm(row.style), norm(row.color), norm(row.size).replace(/^([1-5])XL$/, '$1X')])
-export const emptyProductionState = () => ({ batches: [], shipments: [], receipts: [], adjustments: [], mappings: {}, mappingHistory: [], catalogResolutions: {}, catalogReviews: [] })
+export const emptyProductionState = () => ({ batches: [], shipments: [], receipts: [], adjustments: [], mappings: {}, mappingHistory: [], catalogResolutions: {}, catalogReviews: [], corrections: [] })
 export const productionDay = (now = new Date()) => new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York', year: 'numeric', month: '2-digit', day: '2-digit' }).format(now)
 export const productionFingerprint = rows => JSON.stringify(rows.map(r => [productionSku(r), norm(r.carton), r.quantity]).sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b))))
 export const catalogSignature = rows => JSON.stringify(rows.map(row => [Number(row.id), row.style, row.color, row.size]).sort((a, b) => a[0] - b[0]))
@@ -93,23 +93,24 @@ export function parseProductionRows(source, inventory = null, canonical = row =>
   return result
 }
 export function productionLots(state) {
-  return state.batches.flatMap(batch => batch.rows.map(row => {
-    const sent = state.shipments.flatMap(s => s.lines).filter(l => l.lotId === row.id).reduce((s, l) => s + l.quantity, 0)
-    const adjustment = state.adjustments.filter(a => a.lotId === row.id && !a.shipmentId).reduce((s, a) => s + a.quantity, 0)
+  return state.batches.filter(b => !b.voided).flatMap(batch => batch.rows.map(row => {
+    const sent = state.shipments.filter(s => !s.voided).flatMap(s => s.lines).filter(l => l.lotId === row.id).reduce((s, l) => s + l.quantity, 0)
+    const adjustment = state.adjustments.filter(a => !a.voided && a.lotId === row.id && !a.shipmentId).reduce((s, a) => s + a.quantity, 0)
     return { ...row, batch: batch.reference, date: batch.date, sent, adjustment, guatemala: row.quantity + adjustment - sent }
   }))
 }
 export function pendingShipment(state, shipment) {
+  if (shipment.voided) return []
   return shipment.lines.map(line => {
-    const received = state.receipts.flatMap(r => r.lines).filter(l => l.shipmentId === shipment.id && l.lotId === line.lotId).reduce((s, l) => s + l.quantity, 0)
-    const lost = state.adjustments.filter(a => a.shipmentId === shipment.id && a.lotId === line.lotId).reduce((s, a) => s - a.quantity, 0)
+    const received = state.receipts.filter(r => !r.voided).flatMap(r => r.lines).filter(l => l.shipmentId === shipment.id && l.lotId === line.lotId).reduce((s, l) => s + l.quantity, 0)
+    const lost = state.adjustments.filter(a => !a.voided && a.shipmentId === shipment.id && a.lotId === line.lotId).reduce((s, a) => s - a.quantity, 0)
     return { ...line, received, lost, pending: line.quantity - received - lost }
   })
 }
 export function applyProductionAction(state, body, user, id = crypto.randomUUID(), now = new Date().toISOString(), catalog = null) {
   if (!body || typeof body !== 'object' || Array.isArray(body)) fail('操作格式无效')
   const next = structuredClone(state)
-  const reference = ['import', 'ship', 'receive'].includes(body.action) ? required(body.reference, '单号') : ''
+  const reference = ['import', 'edit-batch', 'ship', 'receive'].includes(body.action) ? required(body.reference, '单号') : ''
   const meta = { id, reference, at: now, by: user, date: text(body.date) || productionDay(new Date(now)), reason: text(body.reason), ...(body.requestId ? { requestId: body.requestId, commandHash: body.commandHash } : {}) }
   if (!/^\d{4}-\d{2}-\d{2}$/.test(meta.date) || Number.isNaN(Date.parse(meta.date)) || new Date(meta.date).toISOString().slice(0, 10) !== meta.date) fail('日期无效')
   if (meta.date > productionDay(new Date(now))) fail('业务日期不能晚于今天（纽约时间）')
@@ -117,14 +118,14 @@ export function applyProductionAction(state, body, user, id = crypto.randomUUID(
     if (next.batches.some(b => norm(b.reference) === norm(reference))) fail('此生产批次已导入，请勿重复上传')
     const rows = parseProductionRows(body.rows, catalog?.inventory, catalog?.canonical)
     const fingerprint = productionFingerprint(rows)
-    if (next.batches.some(b => b.fingerprint === fingerprint) && body.confirmDuplicate !== true) fail('相同生产明细已导入，请核对原批次；若确为新批次，请勾选确认')
+    if (next.batches.some(b => !b.voided && b.fingerprint === fingerprint) && body.confirmDuplicate !== true) fail('相同生产明细已导入，请核对原批次；若确为新批次，请勾选确认')
     next.batches.push({ ...meta, fingerprint, confirmedDuplicate: body.confirmDuplicate === true, rows: rows.map((row, i) => ({ ...row, id: `${id}:${i}` })) })
   } else if (body.action === 'ship' || body.action === 'receive') {
     const list = body.action === 'ship' ? next.shipments : next.receipts
     if (list.some(s => norm(s.reference) === norm(reference))) fail('此单号已使用，请勿重复提交')
     if (!Array.isArray(body.lines) || !body.lines.length || body.lines.length > 10000) fail('请选择货物并填写数量')
     const lots = productionLots(next), seen = new Set()
-    const shipment = body.action === 'receive' ? next.shipments.find(s => s.id === body.shipmentId) : null
+    const shipment = body.action === 'receive' ? next.shipments.find(s => !s.voided && s.id === body.shipmentId) : null
     if (body.action === 'receive' && !shipment) fail('发货单不存在')
     const pending = shipment ? pendingShipment(next, shipment) : []
     const lines = body.lines.map(line => {
@@ -147,12 +148,63 @@ export function applyProductionAction(state, body, user, id = crypto.randomUUID(
     if (meta.date < lot.date) fail('调整日期不能早于生产日期')
     const quantity = whole(body.quantity, '调整数量', true)
     if (body.shipmentId) {
-      const shipment = next.shipments.find(s => s.id === body.shipmentId)
+      const shipment = next.shipments.find(s => !s.voided && s.id === body.shipmentId)
       if (shipment && meta.date < shipment.date) fail('报损日期不能早于发货日期')
       const line = shipment && pendingShipment(next, shipment).find(l => l.lotId === lot.id)
       if (!line || quantity > 0 || -quantity > line.pending) fail('在途报损不能超过待收货数量，且必须填负数')
     } else if (lot.guatemala + quantity < 0 || lot.guatemala + quantity > 2147483647) fail('调整后危地马拉数量超出范围')
     next.adjustments.push({ ...meta, lotId: lot.id, quantity, shipmentId: body.shipmentId || null })
+  } else if (['void', 'restore-batch', 'edit-batch'].includes(body.action)) {
+    if (!meta.reason || meta.reason.length > 500) fail('请填写更正原因，最多500个字符')
+    const kind = body.action === 'void' ? body.targetType : 'batches'
+    if (!['batches', 'shipments', 'receipts', 'adjustments', 'mappingHistory', 'catalogReviews'].includes(kind)) fail('不支持撤销此类记录')
+    const entry = (next[kind] || []).find(e => e.id === body.targetId)
+    if (!entry) fail('原记录不存在')
+    const restoring = body.action === 'restore-batch'
+    if (restoring ? !entry.voided : !!entry.voided) fail(restoring ? '该批次未删除' : '该记录已撤销或删除')
+    const before = structuredClone(entry)
+    if (kind === 'batches' && !restoring) {
+      const ids = new Set(entry.rows.map(r => r.id))
+      if (next.shipments.some(s => !s.voided && s.lines.some(l => ids.has(l.lotId)))) fail('此批次已有发货，请先撤销关联收货、报损和发货，再修改或删除批次')
+      if (next.adjustments.some(a => !a.voided && ids.has(a.lotId))) fail('此批次已有数量调整，请先撤销关联调整')
+    }
+    if (kind === 'shipments') {
+      if (next.receipts.some(r => !r.voided && r.shipmentId === entry.id)) fail('请先撤销此发货单的收货记录')
+      if (next.adjustments.some(a => !a.voided && a.shipmentId === entry.id)) fail('请先撤销此发货单的在途报损')
+    }
+    if (kind === 'mappingHistory') {
+      const keys = entry.sourceKeys || [entry.sku]
+      const index = next.mappingHistory.indexOf(entry)
+      if (next.mappingHistory.slice(index + 1).some(e => !e.voided && (e.sourceKeys || [e.sku]).some(k => keys.includes(k)))) fail('请先撤销同一款式之后的对应关系修改')
+      for (const key of keys) {
+        const previous = entry.previousMappings ? entry.previousMappings[key] : entry.previous
+        if (previous) next.mappings[key] = structuredClone(previous)
+        else delete next.mappings[key]
+      }
+    }
+    if (kind === 'catalogReviews') {
+      if (next.catalogResolutions?.[entry.sku]?.id !== entry.id) fail('请先撤销这个组合之后的核对记录')
+      const previous = next.catalogReviews.slice(0, next.catalogReviews.indexOf(entry)).filter(e => !e.voided && e.sku === entry.sku).at(-1)
+      if (previous) next.catalogResolutions[entry.sku] = structuredClone(previous)
+      else delete next.catalogResolutions[entry.sku]
+    }
+    if (body.action === 'edit-batch') {
+      if (next.batches.some(b => b.id !== entry.id && norm(b.reference) === norm(reference))) fail('此生产批次单号已使用')
+      const rows = parseProductionRows(body.rows, catalog?.inventory, catalog?.canonical)
+      const fingerprint = productionFingerprint(rows)
+      if (next.batches.some(b => b.id !== entry.id && !b.voided && b.fingerprint === fingerprint) && body.confirmDuplicate !== true) fail('相同生产明细已导入，请核对或确认独立批次')
+      Object.assign(entry, { reference, date: meta.date, fingerprint, rows: rows.map((row, i) => ({ ...row, id: `${id}:${i}` })), editedAt: now, editedBy: user })
+    } else if (restoring) {
+      if (next.batches.some(b => b.id !== entry.id && !b.voided && productionFingerprint(b.rows) === productionFingerprint(entry.rows))) fail('已有相同明细的有效批次，请先核对并处理重复批次，再恢复')
+      delete entry.voided
+    } else {
+      entry.voided = { id, at: now, by: user, reason: meta.reason }
+    }
+    // Later movements can consume a positive adjustment; undo must revalidate
+    // the entire affected ledger, rather than simply flipping an audit flag.
+    if (productionLots(next).some(l => l.guatemala < 0 || l.guatemala > 2147483647)) fail('撤销后危地马拉数量超出范围，请先处理后续发货或数量调整')
+    if (next.shipments.filter(s => !s.voided).some(s => pendingShipment(next, s).some(l => l.pending < 0))) fail('撤销后在途数量不足，请先处理后续收货或报损')
+    next.corrections = [...(next.corrections || []), { ...meta, operation: body.action, targetType: kind, targetId: entry.id, reference: entry.reference, before, after: structuredClone(entry) }]
   } else if (body.action === 'catalog-review') {
     if (!catalog?.inventory) fail('请刷新库存目录后核对')
     const group = productionCatalogGroups(catalog.inventory, next.catalogResolutions).find(group => group.key === body.sku)
@@ -182,9 +234,9 @@ export function productionReport(state, inventory, canonical = row => row) {
     if (!groups.has(key)) groups.set(key, { key, sourceKeys: [], style: identity.style, color: identity.color, size: identity.size, produced: 0, guatemala: 0, sent: 0, received: 0, transit: 0, adjustment: 0, lots: [] })
     const row = groups.get(key)
     if (!row.sourceKeys.includes(productionSku(lot))) row.sourceKeys.push(productionSku(lot))
-    row.produced += lot.quantity; row.guatemala += lot.guatemala; row.sent += lot.sent; row.adjustment += state.adjustments.filter(a => a.lotId === lot.id && !a.shipmentId).reduce((s, a) => s + a.quantity, 0); row.lots.push(lot)
+    row.produced += lot.quantity; row.guatemala += lot.guatemala; row.sent += lot.sent; row.adjustment += state.adjustments.filter(a => !a.voided && a.lotId === lot.id && !a.shipmentId).reduce((s, a) => s + a.quantity, 0); row.lots.push(lot)
   }
-  for (const shipment of state.shipments) for (const line of pendingShipment(state, shipment)) {
+  for (const shipment of state.shipments.filter(s => !s.voided)) for (const line of pendingShipment(state, shipment)) {
     const lot = lots.find(l => l.id === line.lotId), row = groups.get(productionSku(canonical(lot)))
     row.received += line.received; row.transit += line.pending
   }
