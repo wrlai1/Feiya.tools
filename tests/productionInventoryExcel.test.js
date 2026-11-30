@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import ExcelJS from 'exceljs'
 import XLSX from 'xlsx'
-import { buildProductionWorkbook } from '../src/utils/productionInventoryExcel.js'
+import { buildProductionWorkbook, buildProductionSizeWorkbook, productionRowsFromWorkbook } from '../src/utils/productionInventoryExcel.js'
 import { parseProductionRows, applyProductionAction, emptyProductionState, productionReport } from '../src/utils/productionInventory.js'
 
 const inventory = [
@@ -115,4 +115,22 @@ test('production template registers total units without box-count fields', async
   const parsed = parseProductionRows(XLSX.utils.sheet_to_json(book.Sheets['生产明细'], { defval: '' }), inventory)
   assert.equal(parsed.length, 1); assert.equal(parsed[0].quantity, 750)
   assert.equal(parsed[0].packing, 'units'); assert.equal(parsed[0].boxes, undefined)
+})
+
+test('horizontal production workbook roundtrips the paper example and checks totals', async () => {
+  const inventory = ['1X', '2X', '3X'].map((size, i) => ({ id: i + 1, style: '5010015', color: 'Black', size, quantity: 0 }))
+  const workbook = buildProductionSizeWorkbook(ExcelJS, inventory, 3), sheet = workbook.getWorksheet('生产明细')
+  assert.deepEqual(sheet.getRow(1).values.slice(1), ['箱号', '款式', '颜色', '1X', '2X', '3X', '总条数'])
+  assert.equal(sheet.getCell('B2').dataValidation.formulae[0], 'P_STYLES')
+  assert.equal(sheet.getCell('C2').dataValidation.type, 'list')
+  sheet.getCell('B2').value = '5010015'; sheet.getCell('C2').value = 'Black'
+  for (const col of ['D', 'E', 'F']) sheet.getCell(col + '2').value = 214
+  sheet.getCell('G2').value = 642
+  const book = XLSX.read(await workbook.xlsx.writeBuffer())
+  book.SheetNames.reverse() // The user may put the instructions before the data.
+  const source = productionRowsFromWorkbook(XLSX, book)
+  assert.deepEqual(parseProductionRows(source, inventory).map(r => [r.size, r.quantity, r.inventoryId]), [['1X', 214, 1], ['2X', 214, 2], ['3X', 214, 3]])
+  assert.throws(() => parseProductionRows([{ ...source[0], 总条数: 641 }], inventory), /不一致/)
+  book.Sheets['生产明细'] = XLSX.utils.aoa_to_sheet([['款式', '颜色', 'S', 'S'], ['A', 'Black', 10, 20]])
+  assert.throws(() => productionRowsFromWorkbook(XLSX, book), /重复列/)
 })

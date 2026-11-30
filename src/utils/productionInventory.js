@@ -46,6 +46,8 @@ function required(value, label) {
 }
 export function parseProductionRows(source, inventory = null, canonical = row => row) {
   if (!Array.isArray(source) || !source.length || source.length > 10000) fail('请上传1–10000行生产明细')
+  source = expandProductionSizeRows(source, inventory)
+  if (source.length > 10000) fail('一次最多导入10000条尺码明细')
   const read = (row, names) => {
     const keys = Object.keys(row).filter(key => names.includes(text(key).toLowerCase()))
     if (keys.length > 1) fail(`存在重复列：${names[0]}`)
@@ -120,6 +122,29 @@ export function parseProductionRows(source, inventory = null, canonical = row =>
   if (result.length > 10000) fail('一次最多导入10000条生产明细')
   if (result.reduce((sum, row) => sum + row.quantity, 0) > 2147483647) fail('本批数量超出限制')
   return result
+}
+const sizeName = value => norm(value).replace(/^([1-5])XL$/, '$1X')
+const sizeHeader = (value, inventory = []) => /^(XS|S|M|L|XL|XXL|XXXL|[1-5]X|OS|ONE SIZE)$/.test(sizeName(value)) || inventory.some(row => sizeName(row.size) === sizeName(value))
+const inputFields = ['箱号', 'carton', '款式', '款号', 'style', '颜色', 'color', '尺码', 'size', '条数', 'quantity', '库存编号', 'inventory id', 'inventoryid', '总条数', '合计', 'total', '箱数', 'boxes', '每箱条数', 'units per box']
+export function expandProductionSizeRows(source, inventory = []) {
+  return source.flatMap((row, index) => {
+    if (!row || typeof row !== 'object' || Array.isArray(row)) fail(`第${index + 2}行：生产明细格式无效`)
+    const sizes = Object.keys(row).filter(key => sizeHeader(key, inventory || []))
+    if (!sizes.length) return [row]
+    const prefix = `第${Number.isInteger(row.__rowNum__) ? row.__rowNum__ + 1 : index + 2}行：`
+    const fields = Object.keys(row).filter(key => key !== '__rowNum__' && !sizes.includes(key))
+    if (fields.some(key => !inputFields.includes(text(key).toLowerCase()))) fail(prefix + '存在无法识别的列，请使用横向尺码模板')
+    if (new Set(sizes.map(sizeName)).size !== sizes.length) fail(prefix + '尺码列重复（例如1X与1XL），请只保留一列')
+    if (Object.values(row).every(value => !text(value))) return []
+    const get = names => { const keys = fields.filter(key => names.includes(text(key).toLowerCase())); if (keys.length > 1) fail(prefix + '存在重复列'); return keys.length ? row[keys[0]] : '' }
+    if (text(get(['尺码', 'size'])) || text(get(['箱数', 'boxes'])) || text(get(['每箱条数', 'units per box'])) || text(get(['库存编号', 'inventory id', 'inventoryid']))) fail(prefix + '横向尺码表只填各尺码条数，不要混填尺码、箱数或库存编号')
+    const base = { style: get(['款式', '款号', 'style']), color: get(['颜色', 'color']), carton: get(['箱号', 'carton']) }
+    const rows = sizes.filter(key => text(row[key]) && !(['number', 'string'].includes(typeof row[key]) && Number(row[key]) === 0)).map(key => ({ ...base, size: sizeName(key), quantity: whole(row[key], prefix + key + '条数'), __rowNum__: Number.isInteger(row.__rowNum__) ? row.__rowNum__ : index + 1 }))
+    if (!rows.length) fail(prefix + '请填写至少一个尺码的正整数条数')
+    const total = get(['总条数', '合计', 'total', '条数', 'quantity']), sum = rows.reduce((s, r) => s + r.quantity, 0)
+    if (text(total) && whole(total, prefix + '总条数') !== sum) fail(prefix + `各尺码合计${sum}条，与填写的总条数${total}不一致`)
+    return rows
+  })
 }
 export function productionCartons(rows) {
   return rows.filter(r => r.packing === 'bulk').reduce((sum, r) => sum + r.boxes, 0) + new Set(rows.filter(r => r.packed && r.packing !== 'bulk').map(r => r.carton)).size
@@ -253,7 +278,7 @@ export function applyProductionAction(state, body, user, id = crypto.randomUUID(
       if (next.batches.some(b => b.id !== entry.id && !b.voided && productionFingerprint(b.rows) === fingerprint) && body.confirmDuplicate !== true) fail('相同生产明细已导入，请核对或确认独立批次')
       Object.assign(entry, { reference, date: meta.date, fingerprint, rows: rows.map((row, i) => ({ ...row, id: `${id}:${i}` })), editedAt: now, editedBy: user })
     } else if (restoring) {
-      if (next.batches.some(b => b.id !== entry.id && !b.voided && productionFingerprint(b.rows) === productionFingerprint(entry.rows))) fail('已有相同明细的有效批次，请先核对并处理重复批次，再恢复')
+      if (next.batches.some(b => b.id !== entry.id && !b.voided && productionFingerprint(b.rows) === productionFingerprint(entry.rows)) && body.confirmDuplicate !== true) fail('已有相同明细的有效批次，请核对并确认这是另一批生产，再恢复')
       delete entry.voided
     } else {
       entry.voided = { id, at: now, by: user, reason: meta.reason }
@@ -262,7 +287,7 @@ export function applyProductionAction(state, body, user, id = crypto.randomUUID(
     // the entire affected ledger, rather than simply flipping an audit flag.
     if (productionLots(next).some(l => l.guatemala < 0 || l.guatemala > 2147483647)) fail('撤销后危地马拉数量超出范围，请先处理后续发货或数量调整')
     if (next.shipments.filter(s => !s.voided).some(s => pendingShipment(next, s).some(l => l.pending < 0))) fail('撤销后在途数量不足，请先处理后续收货或报损')
-    next.corrections = [...(next.corrections || []), { ...meta, operation: body.action, targetType: kind, targetId: entry.id, reference: entry.reference, before, after: structuredClone(entry) }]
+    next.corrections = [...(next.corrections || []), { ...meta, operation: body.action, targetType: kind, targetId: entry.id, reference: entry.reference, confirmedDuplicate: body.confirmDuplicate === true, before, after: structuredClone(entry) }]
   } else if (body.action === 'catalog-review') {
     if (!catalog?.inventory) fail('请刷新库存目录后核对')
     const group = productionCatalogGroups(catalog.inventory, next.catalogResolutions).find(group => group.key === body.sku)

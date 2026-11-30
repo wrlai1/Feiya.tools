@@ -388,6 +388,29 @@ test('production API connects confirmed receipts to stock atomically', async t =
       const response = await call({ action: 'map', sku, targetId: group.members[1].id, reason: '选错行', confirmRemap: true, expectedRevision: data.revision })
       assert.equal(response.code, 400); assert.deepEqual((await get()).state, data.state)
     })
+
+    await t.test('paper and Excel quantities complete the full partial-receipt, correction and restore workflow', async () => {
+      await db.exec("INSERT INTO inventory_balance(style,color,size,quantity) VALUES('PAPER-FLOW','Black','S',0),('PAPER-FLOW','Black','M',0),('PAPER-FLOW','Black','1X',0)")
+      await post({ action: 'import', reference: 'P-PAPER-FLOW', rows: [{ 款式: 'PAPER-FLOW', 颜色: 'Black', S: 250, M: 250, '1X': 250, 总条数: 750 }] })
+      let data = await get(); const batch = data.state.batches.at(-1), lot = batch.rows.find(r => r.size === 'S')
+      const balances = await balance()
+      await post({ action: 'ship', reference: 'S-PAPER-FLOW', lines: [{ lotId: lot.id, quantity: 100 }] })
+      const shipment = (await get()).state.shipments.at(-1)
+      await post({ action: 'receive', reference: 'R-PAPER-FLOW', shipmentId: shipment.id, lines: [{ lotId: lot.id, quantity: 60 }] })
+      const receipt = (await get()).state.receipts.at(-1)
+      await post({ action: 'adjust', lotId: lot.id, shipmentId: shipment.id, quantity: -5, reason: '确认短少' })
+      data = await get(); const loss = data.state.adjustments.at(-1), row = data.report.find(r => r.style === 'PAPER-FLOW' && r.size === 'S')
+      assert.deepEqual([row.produced, row.guatemala, row.transit, row.miami, row.total], [250, 150, 35, 60, 245])
+      await post({ action: 'void', targetType: 'receipts', targetId: receipt.id, reason: '纠正收货录入' })
+      await post({ action: 'void', targetType: 'adjustments', targetId: loss.id, reason: '找回短少' })
+      await post({ action: 'void', targetType: 'shipments', targetId: shipment.id, reason: '纠正发货录入' })
+      assert.deepEqual(await balance(), balances)
+      await post({ action: 'edit-batch', targetId: batch.id, reference: batch.reference, reason: '纸单数量核对', rows: [{ 款式: 'PAPER-FLOW', 颜色: 'Black', S: 240, M: 250, '1X': 250, 总条数: 740 }] })
+      data = await get(); assert.equal(data.state.corrections.at(-1).before.rows.reduce((s, r) => s + r.quantity, 0), 750)
+      await post({ action: 'void', targetType: 'batches', targetId: batch.id, reason: '测试误删' })
+      await post({ action: 'restore-batch', targetId: batch.id, reason: '误删恢复' })
+      data = await get(); assert.equal(data.report.filter(r => r.style === 'PAPER-FLOW').reduce((s, r) => s + r.guatemala, 0), 740)
+    })
   } finally {
     neonConfig.fetchFunction = previousFetch
     if (previousUrl === undefined) delete process.env.DATABASE_URL; else process.env.DATABASE_URL = previousUrl

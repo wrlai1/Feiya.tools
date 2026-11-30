@@ -93,3 +93,42 @@ export function buildProductionWorkbook(ExcelJS, inventory, entryRows = 1000) {
   }
   return workbook
 }
+
+export function productionRowsFromWorkbook(XLSX, book) {
+  const sheet = book.Sheets['生产明细'] || book.Sheets[book.SheetNames[0]]
+  if (!sheet) throw new Error('工作簿没有生产明细')
+  const headers = XLSX.utils.sheet_to_json(sheet, { header: 1, blankrows: true, defval: '' })[0] || []
+  const normalized = headers.map(value => String(value).trim().toUpperCase().replace(/^([1-5])XL$/, '$1X')).filter(Boolean)
+  if (new Set(normalized).size !== normalized.length) throw new Error('表头有重复列，请检查款式、数量和尺码列（1X与1XL只保留一列）')
+  return XLSX.utils.sheet_to_json(sheet, { defval: '' })
+}
+
+export function buildProductionSizeWorkbook(ExcelJS, inventory, entryRows = 1000) {
+  const workbook = buildProductionWorkbook(ExcelJS, inventory, 0), sheet = workbook.getWorksheet('生产明细')
+  const sizes = [...new Set(productionCatalogGroups(inventory).map(row => row.size))]
+  const order = ['XS', 'S', 'M', 'L', 'XL', 'XXL', 'XXXL', '1X', '2X', '3X', '4X', '5X']
+  sizes.sort((a, b) => (order.includes(a) ? order.indexOf(a) : 100) - (order.includes(b) ? order.indexOf(b) : 100) || a.localeCompare(b, undefined, { numeric: true }))
+  sheet.spliceColumns(1, 6)
+  sheet.columns = ['箱号', '款式', '颜色', ...sizes, '总条数'].map((header, i) => ({ header, width: i < 3 ? 24 : 14 }))
+  for (let r = 2; r <= entryRows + 1; r++) {
+    for (let c = 1; c <= 3; c++) sheet.getCell(r, c).numFmt = '@'
+    const validation = formula => ({ type: 'list', allowBlank: true, showErrorMessage: true, errorStyle: 'stop', formulae: [formula] })
+    sheet.getCell(r, 2).dataValidation = validation('P_STYLES')
+    sheet.getCell(r, 3).dataValidation = validation(`INDIRECT(IFERROR(VLOOKUP(${exactLookup(`$B${r}`)},P_STYLE_LOOKUP,2,FALSE),"P_EMPTY"))`)
+    for (let c = 4; c <= sizes.length + 4; c++) {
+      const cell = sheet.getCell(r, c)
+      cell.dataValidation = { type: 'whole', operator: 'between', formulae: [0, 2147483647], allowBlank: true, showErrorMessage: true, errorStyle: 'stop', error: '各尺码填写实际条数；不生产的尺码留空或填0。' }
+      cell.font = { color: { argb: 'FF1D4ED8' } }
+    }
+  }
+  sheet.getRow(1).font = { bold: true, color: { argb: 'FFFFFFFF' } }
+  sheet.getRow(1).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF14532D' } }
+  const guide = workbook.getWorksheet('填写说明')
+  guide.spliceRows(1, guide.rowCount,
+    ['横向尺码生产登记：一行填写款式、颜色和各尺码实际条数；款式、颜色使用下拉选项。'],
+    ['例如1X、2X、3X各214条，合计642条。总条数可填写纸单总数用于核对，也可留空由系统合计。'],
+    ['只填写该款颜色实际存在的尺码，不生产的尺码留空或0；不存在的组合上传时会提示先建立库存。'],
+    ['箱号可留空。纸单若没有标准款号、颜色，请先核对，不能用手写描述代替标准名称。'],
+    ['上传先预览，确认后登记；生产数量记入危地马拉，迈阿密库存不变。'])
+  return workbook
+}
