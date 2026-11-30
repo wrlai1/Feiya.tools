@@ -313,6 +313,30 @@ test('production API connects confirmed receipts to stock atomically', async t =
       const r = await call({ action: 'void', targetType: 'receipts', targetId: receipt.id, reason: '混箱核对', expectedRevision: before.revision })
       assert.equal(r.code, 409); assert.deepEqual(await balance(), balances); assert.deepEqual((await get()).state, before.state)
     })
+
+    await t.test('bulk shipping validates uploaded identities and current quantities on the server', async () => {
+      await post({ action: 'import', reference: 'P-BULK-SHIP', rows: ['S', 'M'].map(size => ({ carton: 'BULK', style: 'UNDO-TEST', color: 'Black', size, quantity: 50 })) })
+      const data = await get(), batch = data.state.batches.at(-1)
+      const shippingRows = batch.rows.map(lot => ({ 生产批次: batch.reference, 箱号: lot.carton, 款式: lot.style, 颜色: lot.color, 尺码: lot.size, 本次发货条数: 30, 发货明细编号: lot.id }))
+      const balances = await balance()
+      for (const invalid of [[shippingRows[0], shippingRows[0]], [{ ...shippingRows[0], 箱号: 'wrong' }], [{ ...shippingRows[0], 本次发货条数: 51 }]]) {
+        const r = await call({ action: 'ship', reference: 'BAD-BULK', shippingRows: invalid, expectedRevision: data.revision })
+        assert.equal(r.code, 400); assert.deepEqual((await get()).state, data.state); assert.deepEqual(await balance(), balances)
+      }
+      const payload = { action: 'ship', reference: 'S-BULK-SHIP', shippingRows, expectedRevision: data.revision, requestId: crypto.randomUUID() }
+      await ok(payload)
+      let after = await get()
+      assert.deepEqual(after.state.shipments.at(-1).lines, batch.rows.map(r => ({ lotId: r.id, quantity: 30 })))
+      assert.deepEqual(await balance(), balances, 'dispatch must never increase existing Miami inventory')
+      assert.equal((await ok(payload)).replayed, true)
+      assert.equal((await get()).revision, after.revision)
+      const stale = await call({ action: 'ship', reference: 'S-STALE-BULK', shippingRows, expectedRevision: after.revision })
+      assert.equal(stale.code, 400); assert.match(stale.body.error, /最新可发20条/)
+      assert.deepEqual((await get()).state, after.state)
+      beforeBatch = () => db.exec("UPDATE production_inventory_state SET revision=revision+1 WHERE key='state'")
+      const race = await call({ action: 'ship', reference: 'S-BULK-RACE', shippingRows: shippingRows.map(r => ({ ...r, 本次发货条数: 1 })), expectedRevision: after.revision })
+      assert.equal(race.code, 409); assert.deepEqual((await get()).state, after.state)
+    })
   } finally {
     neonConfig.fetchFunction = previousFetch
     if (previousUrl === undefined) delete process.env.DATABASE_URL; else process.env.DATABASE_URL = previousUrl
