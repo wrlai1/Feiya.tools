@@ -1,17 +1,12 @@
-import { productionSku } from './productionInventory.js'
+import { productionCatalogGroups } from './productionInventory.js'
 
 // Length prefixes keep lookup keys unambiguous even when names contain separators.
 const lookupKey = values => values.map(value => `${String(value).length}:${value}`).join('')
 const excelKey = cells => cells.map(cell => `LEN(${cell})&":"&${cell}`).join('&')
 export function buildProductionWorkbook(ExcelJS, inventory, entryRows = 1000) {
   if (!inventory?.length) throw new Error('现有库存没有可选SKU，请先在 Stock Management 建立款式、颜色和尺码')
-  const rows = inventory.map(row => ({ ...row, style: String(row.style).trim(), color: String(row.color).trim(), size: String(row.size).trim() }))
-  const seen = new Set()
-  for (const row of rows) {
-    const key = productionSku(row)
-    if (seen.has(key)) throw new Error(`现有库存存在重复组合：${row.style} / ${row.color} / ${row.size}，请先核对`)
-    seen.add(key)
-  }
+  const groups = productionCatalogGroups(inventory)
+  const rows = groups.map(group => ({ style: group.style, color: group.color, size: group.size, id: group.members.length === 1 ? group.members[0].id : '', quantity: group.quantity, count: group.members.length }))
   const workbook = new ExcelJS.Workbook()
   workbook.creator = 'Feiya ERP'
   workbook.calcProperties.fullCalcOnLoad = true
@@ -23,9 +18,15 @@ export function buildProductionWorkbook(ExcelJS, inventory, entryRows = 1000) {
     { header: '条数', key: 'quantity', width: 14 }, { header: '库存编号', key: 'inventoryId', width: 16 },
   ]
   const catalog = workbook.addWorksheet('库存目录', { views: [{ state: 'frozen', ySplit: 1 }] })
-  catalog.columns = [{ header: '款式', key: 'style', width: 24 }, { header: '颜色', key: 'color', width: 28 }, { header: '尺码', key: 'size', width: 14 }, { header: '库存编号', key: 'id', width: 16 }]
-  rows.forEach(row => catalog.addRow({ style: row.style, color: row.color, size: row.size, id: row.id }))
-  catalog.autoFilter = `A1:D${rows.length + 1}`
+  catalog.columns = [{ header: '款式', key: 'style', width: 24 }, { header: '颜色', key: 'color', width: 28 }, { header: '尺码', key: 'size', width: 14 }, { header: '库存编号', key: 'id', width: 16 }, { header: '当前库存合计', key: 'quantity', width: 18 }, { header: '对应记录数', key: 'count', width: 16 }]
+  rows.forEach(row => catalog.addRow({ style: row.style, color: row.color, size: row.size, id: row.id, quantity: row.quantity, count: row.count }))
+  catalog.autoFilter = `A1:F${rows.length + 1}`
+  const duplicates = groups.filter(group => group.members.length > 1)
+  if (duplicates.length) {
+    const review = workbook.addWorksheet('重复组合核对')
+    review.columns = [{ header: '标准款式', key: 'style', width: 22 }, { header: '标准颜色', key: 'color', width: 26 }, { header: '标准尺码', key: 'size', width: 14 }, { header: '库存编号', key: 'id', width: 14 }, { header: '原始款式', key: 'rawStyle', width: 22 }, { header: '原始颜色', key: 'rawColor', width: 26 }, { header: '原始尺码', key: 'rawSize', width: 14 }, { header: '当前条数', key: 'quantity', width: 14 }]
+    for (const group of duplicates) for (const row of group.members) review.addRow({ style: group.style, color: group.color, size: group.size, id: row.id, rawStyle: row.style, rawColor: row.color, rawSize: row.size, quantity: row.quantity })
+  }
   const lists = workbook.addWorksheet('选项数据', { state: 'veryHidden' })
   let offset = 2
   const addList = (name, values) => {
@@ -67,7 +68,8 @@ export function buildProductionWorkbook(ExcelJS, inventory, entryRows = 1000) {
     sheet.getCell(`C${r}`).dataValidation = validation(`INDIRECT(IFERROR(VLOOKUP($B${r},P_STYLE_LOOKUP,2,FALSE),"P_EMPTY"))`)
     sheet.getCell(`D${r}`).dataValidation = validation(`INDIRECT(IFERROR(VLOOKUP(${excelKey([`$B${r}`, `$C${r}`])},P_SIZE_LOOKUP,2,FALSE),"P_EMPTY"))`)
     for (const col of ['E', 'F', 'G']) sheet.getCell(`${col}${r}`).dataValidation = { type: 'whole', operator: 'between', allowBlank: true, formulae: [1, 2147483647], showErrorMessage: true, errorStyle: 'stop', error: '请填写正整数，未使用的行留空。' }
-    sheet.getCell(`H${r}`).value = { formula: `IF(COUNTA(B${r}:D${r})<3,"",IFERROR(VLOOKUP(${excelKey([`B${r}`, `C${r}`, `D${r}`])},P_SKU_LOOKUP,2,FALSE),""))`, result: '' }
+    const idLookup = `VLOOKUP(${excelKey([`B${r}`, `C${r}`, `D${r}`])},P_SKU_LOOKUP,2,FALSE)`
+    sheet.getCell(`H${r}`).value = { formula: `IF(COUNTA(B${r}:D${r})<3,"",IFERROR(IF(${idLookup}>0,${idLookup},""),""))`, result: '' }
     sheet.getCell(`H${r}`).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF1F5F9' } }
   }
   sheet.getCell('H1').note = '随款式、颜色、尺码自动计算。请勿手动修改。上传时会与最新库存再次核对。'
@@ -76,6 +78,7 @@ export function buildProductionWorkbook(ExcelJS, inventory, entryRows = 1000) {
   for (const text of [
     '生产库存导入模板', '第一张表从第2行填写：先下拉选择款式，再选该款颜色和尺码；库存编号自动计算，无需填写。',
     `模板包含下载时的全部现有库存组合，可填${entryRows}行。库存目录页可筛选查询；新款或新颜色请先在现有库存建立，再重新下载。`,
+    '重复组合在下拉中只显示一次，库存编号留空，当前库存为各记录合计。请到系统「库存目录核对」确认同一种货并指定收货记录；不会改动原有库存。',
     '修改款式后请重新选择颜色和尺码。Excel不会自动清除旧选择，上传时将拒绝无效组合。',
     '整箱：填箱数和每箱条数。多箱会按箱号前缀生成编号。条数可留空，若填写必须等于箱数×每箱条数。',
     '混箱：同一个箱号分行选择不同尺码，各行箱数填1或留空，条数填该尺码数量。',

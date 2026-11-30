@@ -66,6 +66,30 @@ test('case differences normalize, invalid or stale combinations cannot create pr
     assert.throws(() => parseProductionRows([{ ...row, ...extra }], inventory), /第2行/)
   }
   assert.throws(() => parseProductionRows([{ ...row, __rowNum__: 20, color: 'Unknown' }], inventory), /第21行/)
-  assert.throws(() => parseProductionRows([row], [...inventory, { ...inventory[0], id: 9 }]), /多条库存/)
+  const duplicated = parseProductionRows([row], [...inventory, { ...inventory[0], id: 9 }])
+  assert.equal(duplicated[0].color, 'Black')
+  assert.equal(duplicated[0].inventoryId, undefined)
   assert.throws(() => buildProductionWorkbook(ExcelJS, []), /没有可选SKU/)
+})
+
+test('reported 80405W plus-size duplicate no longer blocks download or production import', async () => {
+  const duplicated = [
+    { id: 10, style: '80405W', color: 'Yellow/Pink', size: '1XL', quantity: 20 },
+    { id: 11, style: '80405W', color: 'Yellow/Pink', size: '1X', quantity: 30 },
+  ]
+  const before = structuredClone(duplicated)
+  const workbook = buildProductionWorkbook(ExcelJS, [...inventory, ...duplicated], 10)
+  const buffer = await workbook.xlsx.writeBuffer(), reloaded = new ExcelJS.Workbook()
+  await reloaded.xlsx.load(buffer)
+  const catalog = reloaded.getWorksheet('库存目录')
+  assert.equal(catalog.rowCount, inventory.length + 2, 'two aliases produce one dropdown/catalog option')
+  assert.equal(catalog.getCell('C6').value, '1X')
+  assert.equal(catalog.getCell('D6').value, '')
+  assert.match(reloaded.getWorksheet('生产明细').getCell('H2').formula, />0,/, 'blank duplicate IDs must not recalculate as zero')
+  assert.equal(catalog.getCell('E6').value, 50)
+  assert.equal(reloaded.getWorksheet('重复组合核对').rowCount, 3)
+  const rows = parseProductionRows([{ style: '80405W', color: 'Yellow/Pink', size: '1XL', quantity: 10 }], duplicated)
+  assert.equal(rows[0].size, '1X')
+  assert.equal(rows[0].inventoryId, undefined, 'never guess a receiving row for duplicate inventory')
+  assert.deepEqual(duplicated, before, 'template and parsing cannot merge or mutate inventory')
 })

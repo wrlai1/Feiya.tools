@@ -2,9 +2,27 @@
 const text = value => String(value ?? '').trim()
 const norm = value => text(value).toUpperCase()
 export const productionSku = row => JSON.stringify([norm(row.style), norm(row.color), norm(row.size).replace(/^([1-5])XL$/, '$1X')])
-export const emptyProductionState = () => ({ batches: [], shipments: [], receipts: [], adjustments: [], mappings: {}, mappingHistory: [] })
+export const emptyProductionState = () => ({ batches: [], shipments: [], receipts: [], adjustments: [], mappings: {}, mappingHistory: [], catalogResolutions: {}, catalogReviews: [] })
 export const productionDay = (now = new Date()) => new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York', year: 'numeric', month: '2-digit', day: '2-digit' }).format(now)
 export const productionFingerprint = rows => JSON.stringify(rows.map(r => [productionSku(r), norm(r.carton), r.quantity]).sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b))))
+export const catalogSignature = rows => JSON.stringify(rows.map(row => [Number(row.id), row.style, row.color, row.size]).sort((a, b) => a[0] - b[0]))
+export function productionCatalogGroups(inventory, resolutions = {}) {
+  const groups = new Map()
+  for (const row of inventory) {
+    const key = productionSku(row)
+    groups.set(key, [...(groups.get(key) || []), row])
+  }
+  return [...groups].map(([key, members]) => {
+    const sorted = [...members].sort((a, b) => Number(a.id) - Number(b.id))
+    const standard = sorted.find(row => norm(row.size) === JSON.parse(key)[2]) || sorted[0]
+    const signature = catalogSignature(members), resolution = resolutions[key]
+    const reviewed = members.length > 1 && resolution?.signature === signature && members.some(row => row.id === resolution.targetId)
+    return { key, style: text(standard.style), color: text(standard.color), size: text(standard.size), members, signature,
+      quantity: members.reduce((sum, row) => sum + Number(row.quantity), 0), reviewed,
+      target: members.length === 1 ? members[0] : reviewed ? members.find(row => row.id === resolution.targetId) : null,
+      resolution: reviewed ? resolution : null }
+  })
+}
 const fail = message => { throw new Error(message) }
 export function whole(value, label, signed = false) {
   const number = Number(value)
@@ -41,10 +59,10 @@ export function parseProductionRows(source, inventory = null, canonical = row =>
     let inventoryId = text(rawId) ? whole(rawId, `第${rowNumber}行库存编号`) : null
     if (inventory) {
       const matches = catalog.get(productionSku(canonical({ style, color, size }))) || []
-      if (matches.length !== 1) fail(`第${rowNumber}行：${style} / ${color} / ${size} ${matches.length ? '对应多条库存，请先核对库存目录' : '不是现有库存组合，请使用模板下拉选项；新款或新颜色需先建立库存'}`)
-      const target = matches[0]
-      if (inventoryId != null && inventoryId !== target.id) fail(`第${rowNumber}行：库存编号与款式、颜色、尺码不符，或库存已更新，请重新下载模板`)
-      style = target.style; color = target.color; size = target.size; inventoryId = target.id
+      if (!matches.length) fail(`第${rowNumber}行：${style} / ${color} / ${size} 不是现有库存组合，请使用模板下拉选项；新款或新颜色需先建立库存`)
+      const group = productionCatalogGroups(matches)[0]
+      if (inventoryId != null && !matches.some(row => row.id === inventoryId)) fail(`第${rowNumber}行：库存编号与款式、颜色、尺码不符，或库存已更新，请重新下载模板`)
+      style = group.style; color = group.color; size = group.size; inventoryId = inventoryId ?? group.target?.id ?? null
     }
     const carton = text(read(row, ['箱号', 'carton'])) || `未装箱-${index + 1}`
     const countValue = read(row, ['箱数', 'boxes'])
@@ -122,21 +140,26 @@ export function applyProductionAction(state, body, user, id = crypto.randomUUID(
       if (!line || quantity > 0 || -quantity > line.pending) fail('在途报损不能超过待收货数量，且必须填负数')
     } else if (lot.guatemala + quantity < 0 || lot.guatemala + quantity > 2147483647) fail('调整后危地马拉数量超出范围')
     next.adjustments.push({ ...meta, lotId: lot.id, quantity, shipmentId: body.shipmentId || null })
+  } else if (body.action === 'catalog-review') {
+    if (!catalog?.inventory) fail('请刷新库存目录后核对')
+    const group = productionCatalogGroups(catalog.inventory).find(group => group.key === body.sku)
+    const targetId = Number(body.targetId)
+    if (!group || group.members.length < 2 || group.signature !== body.signature) fail('该组合的库存记录已变化，请刷新后重新核对')
+    if (!group.members.some(row => row.id === targetId) || body.confirmSameSku !== true) fail('请选择该组合内的入库记录，并确认这些记录属于同一种货')
+    const resolution = { ...meta, sku: group.key, targetId, signature: group.signature }
+    next.catalogResolutions = { ...(next.catalogResolutions || {}), [group.key]: resolution }
+    next.catalogReviews = [...(next.catalogReviews || []), resolution]
   } else if (body.action === 'map') {
     if (!productionLots(next).some(l => productionSku(l) === body.sku)) fail('生产款式不存在')
     if (!body.target || !body.target.style || !body.target.color || !body.target.size) fail('请选择现有库存SKU')
     next.mappingHistory = [...(next.mappingHistory || []), { ...meta, sku: body.sku, previous: next.mappings[body.sku] || null, target: body.target }]
-    next.mappings[body.sku] = { style: body.target.style, color: body.target.color, size: body.target.size, at: now, by: user }
+    next.mappings[body.sku] = { id: body.target.id, style: body.target.style, color: body.target.color, size: body.target.size, at: now, by: user }
   } else fail('不支持的操作')
   return next
 }
 
 export function productionReport(state, inventory, canonical = row => row) {
-  const groups = new Map(), targets = new Map()
-  for (const stock of inventory) {
-    const key = productionSku(stock)
-    targets.set(key, [...(targets.get(key) || []), stock])
-  }
+  const groups = new Map()
   const lots = productionLots(state)
   for (const lot of lots) {
     const key = productionSku(lot)
@@ -149,11 +172,18 @@ export function productionReport(state, inventory, canonical = row => row) {
     row.received += line.received; row.transit += line.pending
   }
   const claimed = new Map()
+  const catalogGroups = new Map(productionCatalogGroups(inventory, state.catalogResolutions).map(group => [group.key, group]))
   for (const row of groups.values()) {
-    const matches = targets.get(productionSku(canonical(state.mappings[row.key] || row))) || []
-    row.target = matches.length === 1 ? matches[0] : null
-    if (row.target) claimed.set(row.target.id, [...(claimed.get(row.target.id) || []), row])
+    const mapping = state.mappings[row.key]
+    const targetKey = productionSku(canonical(mapping || row)), group = catalogGroups.get(targetKey)
+    row.stockRows = group?.members || []
+    row.target = row.stockRows.length > 1 ? group?.target || null : mapping?.id ? row.stockRows.find(stock => stock.id === mapping.id) || null : group?.target || null
+    row.reviewed = group?.reviewed || false
+    if (group) claimed.set(targetKey, [...(claimed.get(targetKey) || []), row])
   }
-  for (const rows of claimed.values()) if (rows.length > 1) for (const row of rows) { row.target = null; row.mappingConflict = true }
-  return [...groups.values()].map(row => ({ ...row, miami: row.target ? Number(row.target.quantity) : null, total: row.target ? row.guatemala + row.transit + Number(row.target.quantity) : null })).sort((a, b) => a.style.localeCompare(b.style, undefined, { numeric: true }) || a.color.localeCompare(b.color) || a.size.localeCompare(b.size))
+  for (const rows of claimed.values()) if (rows.length > 1) for (const row of rows) { row.target = null; row.stockRows = []; row.mappingConflict = true }
+  return [...groups.values()].map(row => {
+    const miami = row.stockRows.length ? row.stockRows.reduce((sum, stock) => sum + Number(stock.quantity), 0) : null
+    return { ...row, miami, total: miami == null ? null : row.guatemala + row.transit + miami }
+  }).sort((a, b) => a.style.localeCompare(b.style, undefined, { numeric: true }) || a.color.localeCompare(b.color) || a.size.localeCompare(b.size))
 }
