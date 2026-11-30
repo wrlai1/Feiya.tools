@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { applyProductionAction as apply, emptyProductionState, parseProductionRows, productionLots, pendingShipment, productionReport } from '../src/utils/productionInventory.js'
+import { applyProductionAction as apply, emptyProductionState, parseProductionRows, productionLots, pendingShipment, productionReport, productionCatalogGroups } from '../src/utils/productionInventory.js'
 
 const at = '2026-11-29T15:00:00Z'
 const act = (state, body, id = crypto.randomUUID()) => apply(state, body, 'admin', id, at)
@@ -69,4 +69,69 @@ test('duplicate content needs explicit new-batch confirmation and dates follow N
   assert.equal(next.batches.at(-1).date, '2026-11-29')
   assert.equal(next.batches.at(-1).confirmedDuplicate, true)
   assert.throws(() => act(state, { action: 'import', reference: 'P003', date: '2026-02-30', rows, confirmDuplicate: true }), /日期无效/)
+})
+
+test('production, shipping and receiving business dates must follow the physical sequence', () => {
+  let state = act(emptyProductionState(), { action: 'import', reference: 'P', date: '2026-11-27', rows: [{ style: 'A', color: 'B', size: 'S', quantity: 100 }] })
+  const lotId = productionLots(state)[0].id
+  assert.throws(() => act(state, { action: 'ship', reference: 'BAD', date: '2026-11-26', lines: [{ lotId, quantity: 1 }] }), /早于生产/)
+  assert.throws(() => act(state, { action: 'ship', reference: 'FUTURE', date: '2026-11-30', lines: [{ lotId, quantity: 1 }] }), /晚于今天/)
+  state = act(state, { action: 'ship', reference: 'S', date: '2026-11-28', lines: [{ lotId, quantity: 10 }] }, 'shipment')
+  assert.throws(() => act(state, { action: 'receive', reference: 'R', shipmentId: 'shipment', date: '2026-11-27', lines: [{ lotId, quantity: 1 }] }), /早于发货/)
+  assert.throws(() => act(state, { action: 'adjust', lotId, quantity: -1, date: '2026-11-26', reason: 'test' }), /早于生产/)
+})
+
+test('quantities remain conserved across a sequence of partial dispatches, receipts and losses', () => {
+  let state = act(emptyProductionState(), { action: 'import', reference: 'P', rows: [{ style: 'A', color: 'B', size: 'S', quantity: 1000 }] })
+  const lotId = productionLots(state)[0].id
+  for (let n = 0; n < 60; n++) {
+    state = act(state, { action: 'ship', reference: `S${n}`, lines: [{ lotId, quantity: 10 }] }, `shipment${n}`)
+    state = act(state, { action: 'receive', reference: `R${n}`, shipmentId: `shipment${n}`, lines: [{ lotId, quantity: 6 }] })
+    if (n % 2) state = act(state, { action: 'adjust', lotId, shipmentId: `shipment${n}`, quantity: -1, reason: 'confirmed loss' })
+    const report = productionReport(state, [])[0]
+    const losses = state.adjustments.reduce((sum, entry) => sum - entry.quantity, 0)
+    assert.equal(report.produced - losses, report.guatemala + report.transit + report.received)
+    assert.ok(report.guatemala >= 0 && report.transit >= 0)
+  }
+})
+
+test('a reviewed group becoming a singleton stays pending until explicitly checked again', () => {
+  const inventory = [{ id: 1, style: 'A', color: 'Black', size: 'S', quantity: 10 }, { id: 2, style: 'a', color: 'black', size: 's', quantity: 20 }]
+  let state = imported(), group = productionCatalogGroups(inventory)[0]
+  state = apply(state, { action: 'catalog-review', sku: group.key, signature: group.signature, targetId: 1, confirmSameSku: true }, 'admin', 'review1', at, { inventory })
+  assert.equal(productionReport(state, inventory).find(row => row.size === 'S').total, 280)
+  const singleton = [inventory[0]]
+  group = productionCatalogGroups(singleton, state.catalogResolutions)[0]
+  assert.equal(group.needsReview, true); assert.equal(group.target, null)
+  let report = productionReport(state, singleton).find(row => row.size === 'S')
+  assert.equal(report.miami, 10); assert.equal(report.total, null)
+  state = apply(state, { action: 'catalog-review', sku: group.key, signature: group.signature, targetId: 1, confirmSameSku: true }, 'admin', 'review2', at, { inventory: singleton })
+  report = productionReport(state, singleton).find(row => row.size === 'S')
+  assert.equal(report.target.id, 1); assert.equal(report.total, 260)
+})
+
+test('unverified duplicates and negative stock cannot masquerade as a complete physical total', () => {
+  const state = imported()
+  const duplicate = productionReport(state, [{ id: 1, style: 'A', color: 'Black', size: 'S', quantity: 10 }, { id: 2, style: 'a', color: 'black', size: 's', quantity: 20 }]).find(r => r.size === 'S')
+  assert.equal(duplicate.miami, 30)
+  assert.equal(duplicate.quantityUnverified, true)
+  assert.equal(duplicate.total, null)
+  const negative = productionReport(state, [{ id: 1, style: 'A', color: 'Black', size: 'S', quantity: -1 }]).find(r => r.size === 'S')
+  assert.equal(negative.miami, -1)
+  assert.equal(negative.hasNegativeBalance, true)
+  assert.equal(negative.total, null)
+  assert.throws(() => act(state, { action: 'map', sku: duplicate.key, target: { id: 1, style: 'A', color: 'Black', size: 'S' } }), /调整原因/)
+})
+
+test('renamed production identities combine history and count current Miami stock once', () => {
+  let state = act(emptyProductionState(), { action: 'import', reference: 'OLD', rows: [{ carton: 'C1', style: 'OLD', color: 'Black', size: 'S', quantity: 100 }] })
+  state = act(state, { action: 'import', reference: 'NEW', rows: [{ carton: 'C2', style: 'NEW', color: 'Black', size: 'S', quantity: 200 }] })
+  const canonical = row => ({ ...row, style: row.style === 'OLD' ? 'NEW' : row.style })
+  const report = productionReport(state, [{ id: 1, style: 'NEW', color: 'Black', size: 'S', quantity: 50 }], canonical)
+  assert.equal(report.length, 1)
+  assert.equal(report[0].produced, 300)
+  assert.equal(report[0].miami, 50)
+  assert.equal(report[0].total, 350)
+  assert.equal(report[0].sourceKeys.length, 2)
+  assert.equal(state.batches[0].rows[0].style, 'OLD', 'historical production identifiers are preserved')
 })

@@ -3,6 +3,7 @@ import { productionCatalogGroups } from './productionInventory.js'
 // Length prefixes keep lookup keys unambiguous even when names contain separators.
 const lookupKey = values => values.map(value => `${String(value).length}:${value}`).join('')
 const excelKey = cells => cells.map(cell => `LEN(${cell})&":"&${cell}`).join('&')
+const exactLookup = expression => `SUBSTITUTE(SUBSTITUTE(SUBSTITUTE(${expression},"~","~~"),"*","~*"),"?","~?")`
 export function buildProductionWorkbook(ExcelJS, inventory, entryRows = 1000) {
   if (!inventory?.length) throw new Error('现有库存没有可选SKU，请先在 Stock Management 建立款式、颜色和尺码')
   const groups = productionCatalogGroups(inventory)
@@ -65,10 +66,10 @@ export function buildProductionWorkbook(ExcelJS, inventory, entryRows = 1000) {
   for (let r = 2; r <= entryRows + 1; r++) {
     for (const col of ['A', 'B', 'C', 'D']) sheet.getCell(`${col}${r}`).numFmt = '@'
     sheet.getCell(`B${r}`).dataValidation = validation('P_STYLES')
-    sheet.getCell(`C${r}`).dataValidation = validation(`INDIRECT(IFERROR(VLOOKUP($B${r},P_STYLE_LOOKUP,2,FALSE),"P_EMPTY"))`)
-    sheet.getCell(`D${r}`).dataValidation = validation(`INDIRECT(IFERROR(VLOOKUP(${excelKey([`$B${r}`, `$C${r}`])},P_SIZE_LOOKUP,2,FALSE),"P_EMPTY"))`)
+    sheet.getCell(`C${r}`).dataValidation = validation(`INDIRECT(IFERROR(VLOOKUP(${exactLookup(`$B${r}`)},P_STYLE_LOOKUP,2,FALSE),"P_EMPTY"))`)
+    sheet.getCell(`D${r}`).dataValidation = validation(`INDIRECT(IFERROR(VLOOKUP(${exactLookup(excelKey([`$B${r}`, `$C${r}`]))},P_SIZE_LOOKUP,2,FALSE),"P_EMPTY"))`)
     for (const col of ['E', 'F', 'G']) sheet.getCell(`${col}${r}`).dataValidation = { type: 'whole', operator: 'between', allowBlank: true, formulae: [1, 2147483647], showErrorMessage: true, errorStyle: 'stop', error: '请填写正整数，未使用的行留空。' }
-    const idLookup = `VLOOKUP(${excelKey([`B${r}`, `C${r}`, `D${r}`])},P_SKU_LOOKUP,2,FALSE)`
+    const idLookup = `VLOOKUP(${exactLookup(excelKey([`B${r}`, `C${r}`, `D${r}`]))},P_SKU_LOOKUP,2,FALSE)`
     sheet.getCell(`H${r}`).value = { formula: `IF(COUNTA(B${r}:D${r})<3,"",IFERROR(IF(${idLookup}>0,${idLookup},""),""))`, result: '' }
     sheet.getCell(`H${r}`).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF1F5F9' } }
   }

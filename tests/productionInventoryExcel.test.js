@@ -20,7 +20,7 @@ test('downloaded workbook roundtrips dependent dropdowns and the complete live i
   assert.equal(sheet.getCell('B2').dataValidation.type, 'list')
   assert.equal(sheet.getCell('B2').dataValidation.errorStyle, 'stop')
   assert.equal(sheet.getCell('B2').dataValidation.formulae[0], 'P_STYLES')
-  assert.match(sheet.getCell('C2').dataValidation.formulae[0], /VLOOKUP\(\$B2,P_STYLE_LOOKUP/)
+  assert.match(sheet.getCell('C2').dataValidation.formulae[0], /VLOOKUP\(SUBSTITUTE.*\$B2.*P_STYLE_LOOKUP/)
   assert.match(sheet.getCell('D2').dataValidation.formulae[0], /LEN\(\$B2\).*LEN\(\$C2\).*P_SIZE_LOOKUP/)
   assert.match(sheet.getCell('H2').formula, /P_SKU_LOOKUP/)
   assert.equal(reloaded.getWorksheet('选项数据').state, 'veryHidden')
@@ -92,4 +92,16 @@ test('reported 80405W plus-size duplicate no longer blocks download or productio
   assert.equal(rows[0].size, '1X')
   assert.equal(rows[0].inventoryId, undefined, 'never guess a receiving row for duplicate inventory')
   assert.deepEqual(duplicated, before, 'template and parsing cannot merge or mutate inventory')
+})
+
+test('case variations across sizes produce a single coherent dropdown hierarchy', () => {
+  const source = [{ id: 1, style: 'A*?', color: 'Blue', size: 'S', quantity: 1 }, { id: 2, style: 'a*?', color: 'blue', size: 'm', quantity: 2 }]
+  const workbook = buildProductionWorkbook(ExcelJS, source, 2)
+  const catalog = workbook.getWorksheet('库存目录')
+  assert.equal(catalog.getCell('A2').value, catalog.getCell('A3').value)
+  assert.equal(catalog.getCell('B2').value, catalog.getCell('B3').value)
+  const options = workbook.getWorksheet('选项数据')
+  assert.equal(options.getCell('C2').value, 'A*?')
+  assert.equal(options.getCell('C3').value, null)
+  assert.match(workbook.getWorksheet('生产明细').getCell('C2').dataValidation.formulae[0], /"\*","~\*"/)
 })

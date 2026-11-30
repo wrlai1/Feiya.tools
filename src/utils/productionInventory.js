@@ -7,7 +7,12 @@ export const productionDay = (now = new Date()) => new Intl.DateTimeFormat('en-C
 export const productionFingerprint = rows => JSON.stringify(rows.map(r => [productionSku(r), norm(r.carton), r.quantity]).sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b))))
 export const catalogSignature = rows => JSON.stringify(rows.map(row => [Number(row.id), row.style, row.color, row.size]).sort((a, b) => a[0] - b[0]))
 export function productionCatalogGroups(inventory, resolutions = {}) {
-  const groups = new Map()
+  const groups = new Map(), styles = new Map(), colors = new Map()
+  for (const row of [...inventory].sort((a, b) => Number(a.id) - Number(b.id))) {
+    if (!styles.has(norm(row.style))) styles.set(norm(row.style), text(row.style))
+    const colorKey = JSON.stringify([norm(row.style), norm(row.color)])
+    if (!colors.has(colorKey)) colors.set(colorKey, text(row.color))
+  }
   for (const row of inventory) {
     const key = productionSku(row)
     groups.set(key, [...(groups.get(key) || []), row])
@@ -16,10 +21,11 @@ export function productionCatalogGroups(inventory, resolutions = {}) {
     const sorted = [...members].sort((a, b) => Number(a.id) - Number(b.id))
     const standard = sorted.find(row => norm(row.size) === JSON.parse(key)[2]) || sorted[0]
     const signature = catalogSignature(members), resolution = resolutions[key]
-    const reviewed = members.length > 1 && resolution?.signature === signature && members.some(row => row.id === resolution.targetId)
-    return { key, style: text(standard.style), color: text(standard.color), size: text(standard.size), members, signature,
+    const reviewed = !!resolution && resolution.signature === signature && members.some(row => row.id === resolution.targetId)
+    const needsReview = members.length > 1 || !!resolution && !reviewed
+    return { key, style: styles.get(norm(standard.style)), color: colors.get(JSON.stringify([norm(standard.style), norm(standard.color)])), size: norm(standard.size), members, signature, needsReview,
       quantity: members.reduce((sum, row) => sum + Number(row.quantity), 0), reviewed,
-      target: members.length === 1 ? members[0] : reviewed ? members.find(row => row.id === resolution.targetId) : null,
+      target: !needsReview ? members[0] : reviewed ? members.find(row => row.id === resolution.targetId) : null,
       resolution: reviewed ? resolution : null }
   })
 }
@@ -48,6 +54,7 @@ export function parseProductionRows(source, inventory = null, canonical = row =>
   }
   const result = [], seen = new Set()
   for (const [index, row] of source.entries()) {
+    if (!row || typeof row !== 'object' || Array.isArray(row)) fail(`第${index + 2}行：生产明细格式无效`)
     if (Object.entries(row).filter(([key]) => key !== '__rowNum__').every(([, value]) => !text(value))) continue
     const rowNumber = Number.isInteger(row.__rowNum__) ? row.__rowNum__ + 1 : index + 2
     let style = text(read(row, ['款式', '款号', 'style']))
@@ -100,10 +107,12 @@ export function pendingShipment(state, shipment) {
   })
 }
 export function applyProductionAction(state, body, user, id = crypto.randomUUID(), now = new Date().toISOString(), catalog = null) {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) fail('操作格式无效')
   const next = structuredClone(state)
   const reference = ['import', 'ship', 'receive'].includes(body.action) ? required(body.reference, '单号') : ''
-  const meta = { id, reference, at: now, by: user, date: text(body.date) || productionDay(new Date(now)), reason: text(body.reason) }
+  const meta = { id, reference, at: now, by: user, date: text(body.date) || productionDay(new Date(now)), reason: text(body.reason), ...(body.requestId ? { requestId: body.requestId, commandHash: body.commandHash } : {}) }
   if (!/^\d{4}-\d{2}-\d{2}$/.test(meta.date) || Number.isNaN(Date.parse(meta.date)) || new Date(meta.date).toISOString().slice(0, 10) !== meta.date) fail('日期无效')
+  if (meta.date > productionDay(new Date(now))) fail('业务日期不能晚于今天（纽约时间）')
   if (body.action === 'import') {
     if (next.batches.some(b => norm(b.reference) === norm(reference))) fail('此生产批次已导入，请勿重复上传')
     const rows = parseProductionRows(body.rows, catalog?.inventory, catalog?.canonical)
@@ -119,9 +128,11 @@ export function applyProductionAction(state, body, user, id = crypto.randomUUID(
     if (body.action === 'receive' && !shipment) fail('发货单不存在')
     const pending = shipment ? pendingShipment(next, shipment) : []
     const lines = body.lines.map(line => {
+      if (!line || typeof line !== 'object') fail('货物明细格式无效')
       const lot = lots.find(l => l.id === line.lotId)
       if (!lot || seen.has(line.lotId)) fail('货物不存在或重复')
       seen.add(line.lotId)
+      if (meta.date < (shipment?.date || lot.date)) fail(shipment ? '收货日期不能早于发货日期' : '发货日期不能早于生产日期')
       const quantity = whole(line.quantity, '数量')
       const available = shipment ? pending.find(l => l.lotId === lot.id)?.pending : lot.guatemala
       if (available == null || quantity > available) fail(`${lot.carton} / ${lot.size} 数量超过${shipment ? '待收货' : '危地马拉剩余'}数量`)
@@ -133,27 +144,32 @@ export function applyProductionAction(state, body, user, id = crypto.randomUUID(
     if (!meta.reason || meta.reason.length > 500) fail('请填写调整原因，最多500个字符')
     const lot = productionLots(next).find(l => l.id === body.lotId)
     if (!lot) fail('货物不存在')
+    if (meta.date < lot.date) fail('调整日期不能早于生产日期')
     const quantity = whole(body.quantity, '调整数量', true)
     if (body.shipmentId) {
       const shipment = next.shipments.find(s => s.id === body.shipmentId)
+      if (shipment && meta.date < shipment.date) fail('报损日期不能早于发货日期')
       const line = shipment && pendingShipment(next, shipment).find(l => l.lotId === lot.id)
       if (!line || quantity > 0 || -quantity > line.pending) fail('在途报损不能超过待收货数量，且必须填负数')
     } else if (lot.guatemala + quantity < 0 || lot.guatemala + quantity > 2147483647) fail('调整后危地马拉数量超出范围')
     next.adjustments.push({ ...meta, lotId: lot.id, quantity, shipmentId: body.shipmentId || null })
   } else if (body.action === 'catalog-review') {
     if (!catalog?.inventory) fail('请刷新库存目录后核对')
-    const group = productionCatalogGroups(catalog.inventory).find(group => group.key === body.sku)
+    const group = productionCatalogGroups(catalog.inventory, next.catalogResolutions).find(group => group.key === body.sku)
     const targetId = Number(body.targetId)
-    if (!group || group.members.length < 2 || group.signature !== body.signature) fail('该组合的库存记录已变化，请刷新后重新核对')
+    if (!group || !group.needsReview || group.signature !== body.signature) fail('该组合的库存记录已变化，请刷新后重新核对')
     if (!group.members.some(row => row.id === targetId) || body.confirmSameSku !== true) fail('请选择该组合内的入库记录，并确认这些记录属于同一种货')
     const resolution = { ...meta, sku: group.key, targetId, signature: group.signature }
     next.catalogResolutions = { ...(next.catalogResolutions || {}), [group.key]: resolution }
     next.catalogReviews = [...(next.catalogReviews || []), resolution]
   } else if (body.action === 'map') {
-    if (!productionLots(next).some(l => productionSku(l) === body.sku)) fail('生产款式不存在')
+    if (!productionLots(next).some(l => productionSku(catalog?.canonical ? catalog.canonical(l) : l) === body.sku)) fail('生产款式不存在')
+    if (!meta.reason || meta.reason.length > 500 || body.confirmRemap !== true) fail('请填写对应关系调整原因，并确认所选款式、颜色和尺码')
     if (!body.target || !body.target.style || !body.target.color || !body.target.size) fail('请选择现有库存SKU')
-    next.mappingHistory = [...(next.mappingHistory || []), { ...meta, sku: body.sku, previous: next.mappings[body.sku] || null, target: body.target }]
-    next.mappings[body.sku] = { id: body.target.id, style: body.target.style, color: body.target.color, size: body.target.size, at: now, by: user }
+    const sourceKeys = [...new Set([body.sku, ...productionLots(next).filter(l => productionSku(catalog?.canonical ? catalog.canonical(l) : l) === body.sku).map(productionSku)])]
+    const previousMappings = Object.fromEntries(sourceKeys.map(key => [key, next.mappings[key] || null]))
+    next.mappingHistory = [...(next.mappingHistory || []), { ...meta, sku: body.sku, previous: next.mappings[body.sku] || null, previousMappings, sourceKeys, target: body.target }]
+    for (const key of sourceKeys) next.mappings[key] = { id: body.target.id, style: body.target.style, color: body.target.color, size: body.target.size, at: now, by: user }
   } else fail('不支持的操作')
   return next
 }
@@ -162,28 +178,34 @@ export function productionReport(state, inventory, canonical = row => row) {
   const groups = new Map()
   const lots = productionLots(state)
   for (const lot of lots) {
-    const key = productionSku(lot)
-    if (!groups.has(key)) groups.set(key, { key, style: lot.style, color: lot.color, size: lot.size, produced: 0, guatemala: 0, sent: 0, received: 0, transit: 0, adjustment: 0, lots: [] })
+    const identity = canonical(lot), key = productionSku(identity)
+    if (!groups.has(key)) groups.set(key, { key, sourceKeys: [], style: identity.style, color: identity.color, size: identity.size, produced: 0, guatemala: 0, sent: 0, received: 0, transit: 0, adjustment: 0, lots: [] })
     const row = groups.get(key)
+    if (!row.sourceKeys.includes(productionSku(lot))) row.sourceKeys.push(productionSku(lot))
     row.produced += lot.quantity; row.guatemala += lot.guatemala; row.sent += lot.sent; row.adjustment += state.adjustments.filter(a => a.lotId === lot.id && !a.shipmentId).reduce((s, a) => s + a.quantity, 0); row.lots.push(lot)
   }
   for (const shipment of state.shipments) for (const line of pendingShipment(state, shipment)) {
-    const lot = lots.find(l => l.id === line.lotId), row = groups.get(productionSku(lot))
+    const lot = lots.find(l => l.id === line.lotId), row = groups.get(productionSku(canonical(lot)))
     row.received += line.received; row.transit += line.pending
   }
   const claimed = new Map()
   const catalogGroups = new Map(productionCatalogGroups(inventory, state.catalogResolutions).map(group => [group.key, group]))
   for (const row of groups.values()) {
-    const mapping = state.mappings[row.key]
+    const mappings = [state.mappings[row.key], ...row.sourceKeys.map(key => state.mappings[key])].filter(Boolean)
+    const mapping = mappings[0]
+    const mappingConflict = new Set(mappings.map(mapping => productionSku(canonical(mapping)))).size > 1
     const targetKey = productionSku(canonical(mapping || row)), group = catalogGroups.get(targetKey)
-    row.stockRows = group?.members || []
-    row.target = row.stockRows.length > 1 ? group?.target || null : mapping?.id ? row.stockRows.find(stock => stock.id === mapping.id) || null : group?.target || null
+    row.stockRows = mappingConflict ? [] : group?.members || []
+    row.mappingConflict = mappingConflict
+    row.target = mappingConflict ? null : group?.needsReview ? group?.target || null : mapping?.id ? row.stockRows.find(stock => stock.id === mapping.id) || null : group?.target || null
     row.reviewed = group?.reviewed || false
+    row.quantityUnverified = !!group?.needsReview && !group.reviewed
+    row.hasNegativeBalance = row.stockRows.some(stock => Number(stock.quantity) < 0)
     if (group) claimed.set(targetKey, [...(claimed.get(targetKey) || []), row])
   }
   for (const rows of claimed.values()) if (rows.length > 1) for (const row of rows) { row.target = null; row.stockRows = []; row.mappingConflict = true }
   return [...groups.values()].map(row => {
     const miami = row.stockRows.length ? row.stockRows.reduce((sum, stock) => sum + Number(stock.quantity), 0) : null
-    return { ...row, miami, total: miami == null ? null : row.guatemala + row.transit + miami }
+    return { ...row, miami, total: miami == null || row.quantityUnverified || row.hasNegativeBalance ? null : row.guatemala + row.transit + miami }
   }).sort((a, b) => a.style.localeCompare(b.style, undefined, { numeric: true }) || a.color.localeCompare(b.color) || a.size.localeCompare(b.size))
 }
