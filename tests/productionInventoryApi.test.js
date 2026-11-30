@@ -337,6 +337,23 @@ test('production API connects confirmed receipts to stock atomically', async t =
       const race = await call({ action: 'ship', reference: 'S-BULK-RACE', shippingRows: shippingRows.map(r => ({ ...r, 本次发货条数: 1 })), expectedRevision: after.revision })
       assert.equal(race.code, 409); assert.deepEqual((await get()).state, after.state)
     })
+
+    await t.test('carton summaries persist through Excel-shaped imports, box dispatch, receipt and undo', async () => {
+      await post({ action: 'import', reference: 'P-CARTON-SUMMARY', rows: [{ 款式: 'UNDO-TEST', 颜色: 'Black', 尺码: 'M', 箱数: 10, 每箱条数: 50 }, { 款式: 'UNDO-TEST', 颜色: 'Black', 尺码: 'M', 箱数: 5, 每箱条数: 50 }] })
+      let data = await get(), batch = data.state.batches.at(-1), lot = batch.rows[0]
+      assert.equal(batch.rows.length, 1); assert.equal(lot.boxes, 15); assert.equal(lot.quantity, 750)
+      const balances = await balance()
+      await post({ action: 'ship', reference: 'S-CARTON-SUMMARY', lines: [{ lotId: lot.id, boxes: 5 }] })
+      data = await get(); const shipment = data.state.shipments.at(-1)
+      assert.equal(shipment.lines[0].quantity, 250); assert.deepEqual(await balance(), balances)
+      assert.equal(data.report.flatMap(r => r.lots).find(l => l.id === lot.id).guatemala, 500)
+      await post({ action: 'receive', reference: 'R-CARTON-SUMMARY', shipmentId: shipment.id, lines: [{ lotId: lot.id, quantity: 250 }] })
+      const receipt = (await get()).state.receipts.at(-1)
+      await post({ action: 'void', targetType: 'receipts', targetId: receipt.id, reason: '核对撤销' })
+      assert.deepEqual(await balance(), balances)
+      await post({ action: 'void', targetType: 'shipments', targetId: shipment.id, reason: '核对撤销' })
+      data = await get(); assert.equal(data.report.flatMap(r => r.lots).find(l => l.id === lot.id).guatemala, 750)
+    })
   } finally {
     neonConfig.fetchFunction = previousFetch
     if (previousUrl === undefined) delete process.env.DATABASE_URL; else process.env.DATABASE_URL = previousUrl

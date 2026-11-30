@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { applyProductionAction as apply, emptyProductionState, parseProductionRows, productionLots, pendingShipment, productionReport, productionCatalogGroups } from '../src/utils/productionInventory.js'
+import { applyProductionAction as apply, emptyProductionState, parseProductionRows, productionLots, pendingShipment, productionReport, productionCatalogGroups, productionCartons, productionBoxBalance } from '../src/utils/productionInventory.js'
 
 const at = '2026-11-29T15:00:00Z'
 const act = (state, body, id = crypto.randomUUID()) => apply(state, body, 'admin', id, at)
@@ -212,4 +212,30 @@ test('restoring a deleted batch cannot silently duplicate an active replacement'
   state = act(state, { action: 'void', targetType: 'batches', targetId: 'batch', reason: '删除' })
   state = act(state, { action: 'import', reference: 'REPLACEMENT', rows: state.batches[0].rows })
   assert.throws(() => act(state, { action: 'restore-batch', targetId: 'batch', reason: '恢复' }), /相同明细/)
+})
+
+test('unnumbered cartons aggregate by SKU and packing size and support box dispatch with undo', () => {
+  let state = act(emptyProductionState(), { action: 'import', reference: 'BULK', rows: [
+    { style: '5010015', color: 'Black', size: 'M', boxes: 10, 'units per box': 50 },
+    { style: '5010015', color: 'Black', size: 'M', boxes: 5, 'units per box': 50 },
+    { style: '5010015', color: 'Black', size: 'M', boxes: 2, 'units per box': 40 },
+    { carton: 'MIX', style: '5010015', color: 'Black', size: 'S', quantity: 20 },
+    { carton: 'MIX', style: '5010015', color: 'Black', size: 'M', quantity: 30 },
+  ] }, 'bulk')
+  assert.equal(state.batches[0].rows.length, 4)
+  assert.equal(productionCartons(state.batches[0].rows), 18)
+  const row = productionLots(state)[0]
+  assert.equal(row.packing, 'bulk'); assert.equal(row.boxes, 15); assert.equal(row.quantity, 750); assert.equal(row.unitsPerBox, 50)
+  state = act(state, { action: 'ship', reference: 'BOX-SHIP', lines: [{ lotId: row.id, boxes: 5 }] }, 'box-ship')
+  assert.equal(state.shipments[0].lines[0].quantity, 250)
+  assert.equal(productionLots(state)[0].guatemala, 500)
+  assert.throws(() => act(state, { action: 'ship', reference: 'BAD', lines: [{ lotId: row.id, boxes: 2, quantity: 50 }] }), /不一致/)
+  assert.throws(() => act(state, { action: 'ship', reference: 'BAD', lines: [{ lotId: row.id, boxes: 11 }] }), /超过/)
+  assert.throws(() => act(state, { action: 'ship', reference: 'BAD', lines: [{ lotId: row.id, boxes: 1.5 }] }), /整数/)
+  assert.throws(() => act(state, { action: 'ship', reference: 'BAD', lines: [{ lotId: state.batches[0].rows[2].id, boxes: 1 }] }), /混箱或旧箱号/)
+  state = act(state, { action: 'ship', reference: 'LOOSE-SHIP', lines: [{ lotId: row.id, quantity: 30 }] }, 'loose-ship')
+  assert.equal(productionLots(state)[0].guatemala, 470)
+  assert.equal(productionBoxBalance(productionLots(state)[0]), '9箱＋20条（折合）')
+  state = act(state, { action: 'void', targetType: 'shipments', targetId: 'box-ship', reason: '撤销' })
+  assert.equal(productionLots(state)[0].guatemala, 720)
 })

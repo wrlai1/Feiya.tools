@@ -52,7 +52,7 @@ export function parseProductionRows(source, inventory = null, canonical = row =>
     const key = productionSku(row)
     catalog.set(key, [...(catalog.get(key) || []), row])
   }
-  const result = [], seen = new Set()
+  const result = [], seen = new Set(), bulk = new Map()
   for (const [index, row] of source.entries()) {
     if (!row || typeof row !== 'object' || Array.isArray(row)) fail(`第${index + 2}行：生产明细格式无效`)
     if (Object.entries(row).filter(([key]) => key !== '__rowNum__').every(([, value]) => !text(value))) continue
@@ -71,7 +71,8 @@ export function parseProductionRows(source, inventory = null, canonical = row =>
       if (inventoryId != null && !matches.some(row => row.id === inventoryId)) fail(`第${rowNumber}行：库存编号与款式、颜色、尺码不符，或库存已更新，请重新下载模板`)
       style = group.style; color = group.color; size = group.size; inventoryId = inventoryId ?? group.target?.id ?? null
     }
-    const carton = text(read(row, ['箱号', 'carton'])) || `未装箱-${index + 1}`
+    const inputCarton = text(read(row, ['箱号', 'carton']))
+    const carton = inputCarton || `未装箱-${index + 1}`
     const countValue = read(row, ['箱数', 'boxes'])
     const count = text(countValue) ? whole(countValue, '箱数') : 1
     const perValue = read(row, ['每箱条数', 'units per box'])
@@ -80,6 +81,18 @@ export function parseProductionRows(source, inventory = null, canonical = row =>
     const qty = text(qtyValue) ? whole(qtyValue, '条数') : null
     if ((!per && !qty) || (!per && count > 1)) fail(`第${index + 2}行：多箱请填写每箱条数，单箱或混箱请填写条数`)
     if (qty && per && qty !== count * per) fail(`第${index + 2}行：条数与箱数 × 每箱条数不一致`)
+    if (!inputCarton && per) {
+      const key = JSON.stringify([productionSku({ style, color, size }), per])
+      const existing = bulk.get(key)
+      if (existing) {
+        if (existing.inventoryId != null && inventoryId != null && existing.inventoryId !== inventoryId) fail('相同汇总组合的库存编号不一致，请先核对')
+        existing.boxes += count; existing.quantity += count * per
+      } else {
+        const item = { style, color, size, carton: `汇总装箱-${per}条/箱`, quantity: count * per, boxes: count, unitsPerBox: per, packing: 'bulk', packed: true, ...(inventoryId == null ? {} : { inventoryId }) }
+        bulk.set(key, item); result.push(item)
+      }
+      continue
+    }
     if (count > 10000 || result.length + count > 10000) fail('一次最多导入10000条箱内明细')
     for (let n = 0; n < count; n++) {
       const item = { style, color, size, carton: required(count > 1 ? `${carton}-${n + 1}` : carton, '箱号'), quantity: per || qty, ...(inventoryId == null ? {} : { inventoryId }), packed: !carton.startsWith('未装箱-') }
@@ -91,6 +104,21 @@ export function parseProductionRows(source, inventory = null, canonical = row =>
   if (!result.length) fail('请填写至少一行生产数量')
   if (result.reduce((sum, row) => sum + row.quantity, 0) > 2147483647) fail('本批数量超出限制')
   return result
+}
+export function productionCartons(rows) {
+  return rows.filter(r => r.packing === 'bulk').reduce((sum, r) => sum + r.boxes, 0) + new Set(rows.filter(r => r.packed && r.packing !== 'bulk').map(r => r.carton)).size
+}
+export function productionBoxBalance(lot, quantity = lot.guatemala) {
+  if (lot.packing !== 'bulk') return '—'
+  return `${Math.floor(quantity / lot.unitsPerBox)}箱${quantity % lot.unitsPerBox ? `＋${quantity % lot.unitsPerBox}条` : ''}（折合）`
+}
+export function productionShipmentQuantity(lot, line) {
+  const hasBoxes = line.boxes != null && text(line.boxes) !== '' && Number(line.boxes) !== 0
+  if (!hasBoxes) return whole(line.quantity, '发货条数')
+  if (lot.packing !== 'bulk' || !Number.isSafeInteger(lot.unitsPerBox) || lot.unitsPerBox < 1) fail('此明细没有独立的每箱条数，混箱或旧箱号明细请按条数发货')
+  const quantity = whole(whole(line.boxes, '发货箱数') * lot.unitsPerBox, '发货条数')
+  if (line.quantity != null && text(line.quantity) !== '' && Number(line.quantity) !== 0 && whole(line.quantity, '发货条数') !== quantity) fail('发货箱数与条数不一致，请只填一项或核对换算数量')
+  return quantity
 }
 export function productionLots(state) {
   return state.batches.filter(b => !b.voided).flatMap(batch => batch.rows.map(row => {
@@ -134,7 +162,7 @@ export function applyProductionAction(state, body, user, id = crypto.randomUUID(
       if (!lot || seen.has(line.lotId)) fail('货物不存在或重复')
       seen.add(line.lotId)
       if (meta.date < (shipment?.date || lot.date)) fail(shipment ? '收货日期不能早于发货日期' : '发货日期不能早于生产日期')
-      const quantity = whole(line.quantity, '数量')
+      const quantity = shipment ? whole(line.quantity, '数量') : productionShipmentQuantity(lot, line)
       const available = shipment ? pending.find(l => l.lotId === lot.id)?.pending : lot.guatemala
       if (available == null || quantity > available) fail(`${lot.carton} / ${lot.size} 数量超过${shipment ? '待收货' : '危地马拉剩余'}数量`)
       return { lotId: lot.id, quantity, ...(shipment ? { shipmentId: shipment.id } : {}) }

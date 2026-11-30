@@ -105,3 +105,13 @@ test('case variations across sizes produce a single coherent dropdown hierarchy'
   assert.equal(options.getCell('C3').value, null)
   assert.match(workbook.getWorksheet('生产明细').getCell('C2').dataValidation.formulae[0], /"\*","~\*"/)
 })
+
+test('production template allows fifteen unnumbered cartons to roundtrip as one summary', async () => {
+  const workbook = buildProductionWorkbook(ExcelJS, inventory, 3), sheet = workbook.getWorksheet('生产明细')
+  sheet.getCell('B2').value = '0055'; sheet.getCell('C2').value = 'Black'; sheet.getCell('D2').value = 'M'
+  sheet.getCell('E2').value = 15; sheet.getCell('F2').value = 50
+  const book = XLSX.read(await workbook.xlsx.writeBuffer())
+  const parsed = parseProductionRows(XLSX.utils.sheet_to_json(book.Sheets['生产明细'], { defval: '' }), inventory)
+  assert.equal(parsed.length, 1); assert.equal(parsed[0].boxes, 15); assert.equal(parsed[0].unitsPerBox, 50); assert.equal(parsed[0].quantity, 750)
+  assert.equal(parsed[0].packing, 'bulk')
+})
