@@ -18,33 +18,29 @@ export function buildShippingWorkbook(ExcelJS, state) {
   const workbook = new ExcelJS.Workbook()
   workbook.creator = 'Feiya ERP'
   const sheet = workbook.addWorksheet('发货明细', { views: [{ state: 'frozen', ySplit: 1 }] })
-  sheet.columns = [...shippingColumns, '每箱条数', '可发整箱数（下载时）', '本次发货箱数'].map((header, i) => ({ header, width: [30, 24, 22, 26, 12, 24, 20, 52, 16, 24, 20][i] }))
+  sheet.columns = shippingColumns.map((header, i) => ({ header, width: [30, 24, 22, 26, 12, 24, 20, 52, 16, 24, 20][i] }))
   sheet.getRow(1).height = 30
   sheet.getRow(1).eachCell(cell => {
     cell.font = { bold: true, color: { argb: 'FFFFFFFF' } }
     cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF065F46' } }
   })
   for (const lot of lots) {
-    const row = sheet.addRow([lot.batch, lot.carton, lot.style, lot.color, lot.size, lot.guatemala, null, lot.id, lot.packing === 'bulk' ? lot.unitsPerBox : '', lot.packing === 'bulk' ? Math.floor(lot.guatemala / lot.unitsPerBox) : '', null])
+    const row = sheet.addRow([lot.batch, lot.carton, lot.style, lot.color, lot.size, lot.guatemala, null, lot.id])
     for (const column of [1, 2, 3, 4, 5, 8]) row.getCell(column).numFmt = '@'
-    const boxCell = row.getCell(11)
-    boxCell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFDBEAFE' } }
-    boxCell.font = { color: { argb: 'FF1D4ED8' } }
-    boxCell.dataValidation = { type: 'whole', operator: 'between', formulae: [0, lot.packing === 'bulk' ? Math.floor(lot.guatemala / lot.unitsPerBox) : 0], allowBlank: true, showErrorMessage: true, errorStyle: 'stop', error: '汇总装箱可按可发整箱数填写，其他明细请按条数发货。' }
     const quantity = row.getCell(7)
     quantity.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFDBEAFE' } }
     quantity.font = { color: { argb: 'FF1D4ED8' } }
     quantity.dataValidation = { type: 'whole', operator: 'between', formulae: [0, lot.guatemala], allowBlank: true,
       showErrorMessage: true, errorStyle: 'stop', errorTitle: '发货数量无效', error: `请填0至${lot.guatemala}的整数；不发的留空。` }
   }
-  sheet.autoFilter = `A1:K${lots.length + 1}`
+  sheet.autoFilter = `A1:H${lots.length + 1}`
   const guide = workbook.addWorksheet('填写说明')
   guide.columns = [{ width: 110 }]
   for (const line of [
-    '批量发货：填写蓝色的“本次发货箱数”或“本次发货条数”，建议只填其中一项。',
+    '批量发货：只填写蓝色的“本次发货条数”，全部按条数追踪。',
     '不发的货留空或填0；可删除不发的行。可按生产批次、箱号、款式、颜色、尺码筛选后填写。',
     '同一个箱号有多个尺码时，每个尺码各占一行，请分别填写本次发出的条数。',
-    '汇总装箱：箱数×系统记录的每箱条数自动换算；不同每箱条数分行。混箱和旧箱号明细请只填条数。',
+    '例如本次发出250条，就填写250；不需要换算或填写箱数。',
     '请保留其他列和发货明细编号。编号用于区分不同批次、箱号与尺码，不能手工替换。',
     '可发数量是下载时的参考值。上传和最终确认时，系统会重新检查最新剩余数量。',
     '上传后只生成待确认预览；填好发货单号、业务日期并点击确认后才实际发货。',

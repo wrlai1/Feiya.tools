@@ -239,3 +239,22 @@ test('unnumbered cartons aggregate by SKU and packing size and support box dispa
   state = act(state, { action: 'void', targetType: 'shipments', targetId: 'box-ship', reason: '撤销' })
   assert.equal(productionLots(state)[0].guatemala, 720)
 })
+
+test('quantity-only rows combine within a batch while preserving SKU, mixed carton and batch identities', () => {
+  assert.throws(() => parseProductionRows([{ carton: 'OLD', style: 'A', color: 'Black', size: 'S', boxes: 10000, 'units per box': 1 }, { style: 'A', color: 'Black', size: 'M', quantity: 1 }]), /最多导入10000/)
+  let state = act(emptyProductionState(), { action: 'import', reference: 'UNITS', rows: [
+    { style: '5010015', color: 'Black', size: 'M', quantity: 500 },
+    { style: '5010015', color: 'Black', size: 'M', quantity: 250 },
+    { carton: 'MIX', style: '5010015', color: 'Black', size: 'M', quantity: 20 },
+    { carton: 'MIX', style: '5010015', color: 'Black', size: 'S', quantity: 30 },
+  ] }, 'units')
+  assert.equal(state.batches[0].rows.length, 3)
+  assert.equal(state.batches[0].rows[0].quantity, 750)
+  assert.equal(state.batches[0].rows[0].boxes, undefined)
+  state = act(state, { action: 'ship', reference: 'U-SHIP', lines: [{ lotId: 'units:0', quantity: 250 }] })
+  assert.equal(productionLots(state)[0].guatemala, 500)
+  assert.throws(() => act(state, { action: 'ship', reference: 'BAD-BOX', lines: [{ lotId: 'units:0', boxes: 5 }] }), /按条数发货/)
+  state = act(state, { action: 'import', reference: 'UNITS-OTHER', rows: [{ style: '5010015', color: 'Black', size: 'M', quantity: 100 }] }, 'other-units')
+  assert.equal(state.batches[1].rows[0].quantity, 100)
+  assert.equal(state.batches[0].rows[0].quantity, 750)
+})

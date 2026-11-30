@@ -58,10 +58,12 @@ test('wrong template and missing or duplicated column headers cannot silently se
 test('bulk-carton workbook accepts boxes or units using server packing size, retaining old templates', async () => {
   const state = apply(emptyProductionState(), { action: 'import', reference: 'P', rows: [{ style: 'A', color: 'Black', size: 'M', boxes: 15, 'units per box': 50 }] }, 'admin', 'bulk')
   const workbook = buildShippingWorkbook(ExcelJS, state), sheet = workbook.getWorksheet('发货明细')
-  assert.equal(sheet.getCell('F2').value, 750); assert.equal(sheet.getCell('I2').value, 50); assert.equal(sheet.getCell('J2').value, 15)
-  sheet.getCell('K2').value = 5
+  assert.equal(sheet.getCell('F2').value, 750)
+  assert.equal(sheet.columnCount, 8, 'new exports only request quantities in units')
+  sheet.getCell('G2').value = 250
   let rows = shippingRowsFromWorkbook(XLSX, XLSX.read(await workbook.xlsx.writeBuffer()))
   assert.deepEqual(parseShippingRows(rows, state), [{ lotId: 'bulk:0', quantity: 250 }])
+  rows = [{ ...rows[0], 本次发货条数: '', 本次发货箱数: 5 }] // Older files remain readable.
   assert.throws(() => parseShippingRows([{ ...rows[0], 本次发货条数: 100 }], state), /不一致/)
   assert.throws(() => parseShippingRows([{ ...rows[0], 本次发货箱数: 16 }], state), /最新可发/)
   // Per-box values in an editable workbook are descriptive, never authoritative.

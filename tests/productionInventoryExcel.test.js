@@ -22,7 +22,7 @@ test('downloaded workbook roundtrips dependent dropdowns and the complete live i
   assert.equal(sheet.getCell('B2').dataValidation.formulae[0], 'P_STYLES')
   assert.match(sheet.getCell('C2').dataValidation.formulae[0], /VLOOKUP\(SUBSTITUTE.*\$B2.*P_STYLE_LOOKUP/)
   assert.match(sheet.getCell('D2').dataValidation.formulae[0], /LEN\(\$B2\).*LEN\(\$C2\).*P_SIZE_LOOKUP/)
-  assert.match(sheet.getCell('H2').formula, /P_SKU_LOOKUP/)
+  assert.match(sheet.getCell('F2').formula, /P_SKU_LOOKUP/)
   assert.equal(reloaded.getWorksheet('选项数据').state, 'veryHidden')
   assert.equal(reloaded.getWorksheet('库存目录').rowCount, inventory.length + 1)
   assert.equal(reloaded.getWorksheet('库存目录').getCell('A2').value, '0055')
@@ -46,7 +46,7 @@ test('filled mixed-carton workbook uploads using the exact current inventory ide
   const workbook = buildProductionWorkbook(ExcelJS, inventory, 10), sheet = workbook.getWorksheet('生产明细')
   for (const [r, size, qty] of [[2, 'S', 20], [3, 'M', 30]]) {
     sheet.getCell(`A${r}`).value = 'MIX1'; sheet.getCell(`B${r}`).value = '0055'
-    sheet.getCell(`C${r}`).value = 'Black'; sheet.getCell(`D${r}`).value = size; sheet.getCell(`G${r}`).value = qty
+    sheet.getCell(`C${r}`).value = 'Black'; sheet.getCell(`D${r}`).value = size; sheet.getCell(`E${r}`).value = qty
   }
   const buffer = await workbook.xlsx.writeBuffer(), book = XLSX.read(buffer, { type: 'buffer' })
   const source = XLSX.utils.sheet_to_json(book.Sheets['生产明细'], { defval: '' })
@@ -85,7 +85,7 @@ test('reported 80405W plus-size duplicate no longer blocks download or productio
   assert.equal(catalog.rowCount, inventory.length + 2, 'two aliases produce one dropdown/catalog option')
   assert.equal(catalog.getCell('C6').value, '1X')
   assert.equal(catalog.getCell('D6').value, '')
-  assert.match(reloaded.getWorksheet('生产明细').getCell('H2').formula, />0,/, 'blank duplicate IDs must not recalculate as zero')
+  assert.match(reloaded.getWorksheet('生产明细').getCell('F2').formula, />0,/, 'blank duplicate IDs must not recalculate as zero')
   assert.equal(catalog.getCell('E6').value, 50)
   assert.equal(reloaded.getWorksheet('重复组合核对').rowCount, 3)
   const rows = parseProductionRows([{ style: '80405W', color: 'Yellow/Pink', size: '1XL', quantity: 10 }], duplicated)
@@ -106,12 +106,13 @@ test('case variations across sizes produce a single coherent dropdown hierarchy'
   assert.match(workbook.getWorksheet('生产明细').getCell('C2').dataValidation.formulae[0], /"\*","~\*"/)
 })
 
-test('production template allows fifteen unnumbered cartons to roundtrip as one summary', async () => {
+test('production template registers total units without box-count fields', async () => {
   const workbook = buildProductionWorkbook(ExcelJS, inventory, 3), sheet = workbook.getWorksheet('生产明细')
   sheet.getCell('B2').value = '0055'; sheet.getCell('C2').value = 'Black'; sheet.getCell('D2').value = 'M'
-  sheet.getCell('E2').value = 15; sheet.getCell('F2').value = 50
+  sheet.getCell('E2').value = 750
+  assert.deepEqual(sheet.getRow(1).values.slice(1), ['箱号', '款式', '颜色', '尺码', '条数', '库存编号'])
   const book = XLSX.read(await workbook.xlsx.writeBuffer())
   const parsed = parseProductionRows(XLSX.utils.sheet_to_json(book.Sheets['生产明细'], { defval: '' }), inventory)
-  assert.equal(parsed.length, 1); assert.equal(parsed[0].boxes, 15); assert.equal(parsed[0].unitsPerBox, 50); assert.equal(parsed[0].quantity, 750)
-  assert.equal(parsed[0].packing, 'bulk')
+  assert.equal(parsed.length, 1); assert.equal(parsed[0].quantity, 750)
+  assert.equal(parsed[0].packing, 'units'); assert.equal(parsed[0].boxes, undefined)
 })

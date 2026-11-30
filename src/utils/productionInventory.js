@@ -52,7 +52,7 @@ export function parseProductionRows(source, inventory = null, canonical = row =>
     const key = productionSku(row)
     catalog.set(key, [...(catalog.get(key) || []), row])
   }
-  const result = [], seen = new Set(), bulk = new Map()
+  const result = [], seen = new Set(), bulk = new Map(), units = new Map()
   for (const [index, row] of source.entries()) {
     if (!row || typeof row !== 'object' || Array.isArray(row)) fail(`第${index + 2}行：生产明细格式无效`)
     if (Object.entries(row).filter(([key]) => key !== '__rowNum__').every(([, value]) => !text(value))) continue
@@ -93,6 +93,17 @@ export function parseProductionRows(source, inventory = null, canonical = row =>
       }
       continue
     }
+    if (!inputCarton) {
+      const key = productionSku({ style, color, size }), existing = units.get(key)
+      if (existing) {
+        if (existing.inventoryId != null && inventoryId != null && existing.inventoryId !== inventoryId) fail('相同款色码的库存编号不一致，请先核对')
+        existing.quantity += qty
+      } else {
+        const item = { style, color, size, carton: '按条汇总', quantity: qty, packing: 'units', packed: false, ...(inventoryId == null ? {} : { inventoryId }) }
+        units.set(key, item); result.push(item)
+      }
+      continue
+    }
     if (count > 10000 || result.length + count > 10000) fail('一次最多导入10000条箱内明细')
     for (let n = 0; n < count; n++) {
       const item = { style, color, size, carton: required(count > 1 ? `${carton}-${n + 1}` : carton, '箱号'), quantity: per || qty, ...(inventoryId == null ? {} : { inventoryId }), packed: !carton.startsWith('未装箱-') }
@@ -102,6 +113,7 @@ export function parseProductionRows(source, inventory = null, canonical = row =>
     }
   }
   if (!result.length) fail('请填写至少一行生产数量')
+  if (result.length > 10000) fail('一次最多导入10000条生产明细')
   if (result.reduce((sum, row) => sum + row.quantity, 0) > 2147483647) fail('本批数量超出限制')
   return result
 }
