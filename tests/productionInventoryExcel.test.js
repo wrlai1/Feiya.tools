@@ -110,7 +110,7 @@ test('production template registers total units without box-count fields', async
   const workbook = buildProductionWorkbook(ExcelJS, inventory, 3), sheet = workbook.getWorksheet('生产明细')
   sheet.getCell('B2').value = '0055'; sheet.getCell('C2').value = 'Black'; sheet.getCell('D2').value = 'M'
   sheet.getCell('E2').value = 750
-  assert.deepEqual(sheet.getRow(1).values.slice(1), ['箱号', '款式', '颜色', '尺码', '条数', '库存编号'])
+  assert.deepEqual(sheet.getRow(1).values.slice(1), ['箱号', '款式', '颜色', '尺码', '条数', '库存编号', '备注'])
   const book = XLSX.read(await workbook.xlsx.writeBuffer())
   const parsed = parseProductionRows(XLSX.utils.sheet_to_json(book.Sheets['生产明细'], { defval: '' }), inventory)
   assert.equal(parsed.length, 1); assert.equal(parsed[0].quantity, 750)
@@ -120,7 +120,7 @@ test('production template registers total units without box-count fields', async
 test('horizontal production workbook roundtrips the paper example and checks totals', async () => {
   const inventory = ['1X', '2X', '3X'].map((size, i) => ({ id: i + 1, style: '5010015', color: 'Black', size, quantity: 0 }))
   const workbook = buildProductionSizeWorkbook(ExcelJS, inventory, 3), sheet = workbook.getWorksheet('生产明细')
-  assert.deepEqual(sheet.getRow(1).values.slice(1), ['箱号', '款式', '颜色', '1X', '2X', '3X', '总条数'])
+  assert.deepEqual(sheet.getRow(1).values.slice(1), ['箱号', '款式', '颜色', '1X', '2X', '3X', '总条数', '备注'])
   assert.equal(sheet.getCell('B2').dataValidation.formulae[0], 'P_STYLES')
   assert.equal(sheet.getCell('C2').dataValidation.type, 'list')
   sheet.getCell('B2').value = '5010015'; sheet.getCell('C2').value = 'Black'
@@ -140,8 +140,8 @@ test('dropdown template excludes brand text from sizes and preserves rejected re
   const before = structuredClone(source), workbook = buildProductionWorkbook(ExcelJS, source, 3)
   const loaded = new ExcelJS.Workbook(); await loaded.xlsx.load(await workbook.xlsx.writeBuffer())
   const sheet = loaded.getWorksheet('生产明细')
-  assert.equal(sheet.columnCount, 6)
-  assert.deepEqual(sheet.getRow(1).values.slice(1), ['箱号', '款式', '颜色', '尺码', '条数', '库存编号'])
+  assert.equal(sheet.columnCount, 7)
+  assert.deepEqual(sheet.getRow(1).values.slice(1), ['箱号', '款式', '颜色', '尺码', '条数', '库存编号', '备注'])
   assert.equal(sheet.getCell('D2').dataValidation.type, 'list')
   assert.equal(loaded.getWorksheet('库存目录').rowCount, inventory.length + 1)
   const options = loaded.getWorksheet('选项数据')
@@ -152,4 +152,18 @@ test('dropdown template excludes brand text from sizes and preserves rejected re
   assert.throws(() => parseProductionRows([{ 款式: '0055', 颜色: 'Black', S: 10, 'Lauren & Riley': 20 }], source), /无法识别/)
   const wide = buildProductionSizeWorkbook(ExcelJS, source, 2)
   assert.equal(wide.getWorksheet('生产明细').getRow(1).values.includes('Lauren & Riley'), false)
+})
+
+test('last-column notes roundtrip without changing the standard color or losing quantity provenance', async () => {
+  const workbook = buildProductionWorkbook(ExcelJS, inventory, 3), sheet = workbook.getWorksheet('生产明细')
+  sheet.getCell('B2').value = '0055'; sheet.getCell('C2').value = 'Black'; sheet.getCell('D2').value = 'M'; sheet.getCell('E2').value = 10
+  sheet.getCell('G2').value = '工厂颜色写Negro；对应迈阿密Black\n纸单A-12'
+  const book = XLSX.read(await workbook.xlsx.writeBuffer()), source = productionRowsFromWorkbook(XLSX, book)
+  const rows = parseProductionRows(source, inventory)
+  assert.equal(rows[0].notes, sheet.getCell('G2').value); assert.equal(rows[0].color, 'Black')
+  const separate = parseProductionRows([{ style: '0055', color: 'Black', size: 'M', quantity: 10, 备注: '纸单A' }, { style: '0055', color: 'Black', size: 'M', quantity: 20, 备注: '纸单B' }], inventory)
+  assert.deepEqual(separate.map(r => [r.quantity, r.notes]), [[10, '纸单A'], [20, '纸单B']])
+  const wide = parseProductionRows([{ 款式: '0055', 颜色: 'Black', S: 5, M: 8, 总条数: 13, 备注: '原色名不同' }], inventory)
+  assert.deepEqual(wide.map(r => r.notes), ['原色名不同', '原色名不同'])
+  assert.throws(() => parseProductionRows([{ style: '0055', color: 'Black', size: 'M', quantity: 1, notes: 'a'.repeat(501) }], inventory), /备注最多500/)
 })

@@ -423,6 +423,98 @@ test('production API connects confirmed receipts to stock atomically', async t =
       assert.deepEqual((await get()).state, before.state)
       assert.equal((await get()).inventory.find(r => r.id === target.id).quantity, 9)
     })
+
+    const undoPreview = async (targetType, targetId) => { const data = await get(); return ok({ action: 'undo-preview', targetType, targetId, expectedRevision: data.revision }) }
+    await t.test('cascade from production reverses receipts atomically, restoring negative stock while preserving sales and returns', async () => {
+      await db.exec("INSERT INTO inventory_balance(style,color,size,quantity) VALUES('CHAIN','Black','S',-100),('CHAIN','Black','M',40)")
+      await post({ action: 'import', reference: 'P-CHAIN', rows: [{ style: 'CHAIN', color: 'Black', size: 'S', quantity: 500, 备注: '工厂色名Negro，对应Black' }, { style: 'CHAIN', color: 'Black', size: 'M', quantity: 100 }] })
+      const root = (await get()).state.batches.at(-1), sLot = root.rows.find(r => r.size === 'S'), mLot = root.rows.find(r => r.size === 'M')
+      await post({ action: 'import', reference: 'P-CHAIN-OTHER', rows: [{ style: 'CHAIN', color: 'Black', size: 'S', quantity: 50 }] })
+      const other = (await get()).state.batches.at(-1)
+      await post({ action: 'ship', reference: 'S-CHAIN-MIX', lines: [{ lotId: sLot.id, quantity: 240 }, { lotId: other.rows[0].id, quantity: 10 }] })
+      const mixed = (await get()).state.shipments.at(-1)
+      await post({ action: 'receive', reference: 'R-CHAIN-1', shipmentId: mixed.id, lines: [{ lotId: sLot.id, quantity: 120 }, { lotId: other.rows[0].id, quantity: 10 }] })
+      await post({ action: 'receive', reference: 'R-CHAIN-2', shipmentId: mixed.id, lines: [{ lotId: sLot.id, quantity: 100 }] })
+      await post({ action: 'adjust', shipmentId: mixed.id, lotId: sLot.id, quantity: -5, reason: '短少' })
+      await post({ action: 'adjust', lotId: sLot.id, quantity: 3, reason: '盘点补记' })
+      await post({ action: 'ship', reference: 'S-CHAIN-M', lines: [{ lotId: mLot.id, quantity: 20 }] })
+      const mShip = (await get()).state.shipments.at(-1)
+      await post({ action: 'receive', reference: 'R-CHAIN-M', shipmentId: mShip.id, lines: [{ lotId: mLot.id, quantity: 5 }] })
+      await db.exec("UPDATE inventory_balance SET quantity=quantity-15 WHERE style='CHAIN' AND size='S'; INSERT INTO inventory_transactions(transaction_type,source_file,applied_units,row_count,applied_by) VALUES('sales','CHAIN-SALE',20,1,'test'),('returns','CHAIN-RETURN',5,1,'test')")
+      const preview = await undoPreview('batches', root.id)
+      assert.equal(preview.requiresNegativeConfirmation, true)
+      assert.deepEqual(preview.rows.map(r => [r.size,r.before,r.after]).sort(), [['M',45,40],['S',115,-115]])
+      assert.equal(preview.operations.filter(o => o.type === 'receipts').length, 3)
+      assert.equal(preview.operations.some(o => o.type === 'batches' && o.id === other.id), false)
+      const body = { action: 'cascade-void', targetType: 'batches', targetId: root.id, reason: '撤销整条生产链', planHash: preview.planHash, expectedRevision: preview.revision, requestId: crypto.randomUUID() }
+      assert.equal((await call(body)).code, 400, 'negative results require explicit confirmation')
+      const payload = { ...body, confirmNegative: true }
+      await ok(payload)
+      let data = await get()
+      assert.equal(data.state.batches.find(b => b.id === root.id).voided != null, true)
+      assert.equal(data.state.corrections.find(c => c.operation === 'cascade-void' && c.targetId === root.id).before.rows[0].notes, '工厂色名Negro，对应Black')
+      assert.equal(data.state.batches.find(b => b.id === other.id).voided, undefined)
+      assert.equal(data.report.flatMap(r => r.lots).find(l => l.id === other.rows[0].id).guatemala, 50)
+      assert.deepEqual(data.inventory.filter(r => r.style === 'CHAIN').map(r => [r.size,r.quantity]).sort(), [['M',40],['S',-115]])
+      assert.equal((await db.query("SELECT COUNT(*)::int AS n FROM inventory_transactions WHERE source_file IN ('CHAIN-SALE','CHAIN-RETURN') AND rolled_back_at IS NULL")).rows[0].n, 2)
+      assert.equal((await db.query("SELECT applied_units FROM inventory_transactions WHERE transaction_type='production_cascade' ORDER BY id DESC LIMIT 1")).rows[0].applied_units, -235)
+      const quantities = await balance()
+      assert.equal((await ok(payload)).replayed, true); assert.deepEqual(await balance(), quantities)
+    })
+    const cascadeFixture = async suffix => {
+      const style = 'CHAIN-' + suffix
+      await db.query('INSERT INTO inventory_balance(style,color,size,quantity) VALUES($1,$2,$3,12)', [style,'Black','S'])
+      await post({ action: 'import', reference: 'P-' + suffix, rows: [{ style, color: 'Black', size: 'S', quantity: 50 }] })
+      const batch = (await get()).state.batches.at(-1)
+      await post({ action: 'ship', reference: 'S-' + suffix, lines: [{ lotId: batch.rows[0].id, quantity: 20 }] })
+      const shipment = (await get()).state.shipments.at(-1)
+      await post({ action: 'receive', reference: 'R-' + suffix, shipmentId: shipment.id, lines: [{ lotId: batch.rows[0].id, quantity: 20 }] })
+      const receipt = (await get()).state.receipts.at(-1)
+      return { batch, shipment, receipt, stockId: receipt.lines[0].target.id }
+    }
+    await t.test('already rolled-back receipts synchronize without a second stock deduction, even after stock IDs change', async () => {
+      const f = await cascadeFixture('SYNC')
+      await db.query("UPDATE inventory_balance SET quantity=12,color='RESTORED' WHERE id=$1", [f.stockId])
+      await db.query('UPDATE inventory_transactions SET rolled_back_at=NOW() WHERE source_hash=$1', [f.receipt.inventoryHash])
+      const preview = await undoPreview('shipments', f.shipment.id), quantities = await balance()
+      assert.equal(preview.links[0].status, 'rolled_back'); assert.deepEqual(preview.rows, [])
+      await ok({ action: 'cascade-void', targetType: 'shipments', targetId: f.shipment.id, reason: '现有库存已恢复，同步回溯', expectedRevision: preview.revision, planHash: preview.planHash })
+      assert.deepEqual(await balance(), quantities)
+      const data = await get()
+      assert.equal(data.state.receipts.find(r => r.id === f.receipt.id).voided != null, true)
+      assert.equal(data.report.flatMap(r => r.lots).find(l => l.id === f.batch.rows[0].id).guatemala, 50)
+      assert.equal(data.state.corrections.find(c => c.targetId === f.receipt.id && c.operation === 'cascade-void').inventoryEffect, 'already_rolled_back')
+    })
+    await t.test('cascade failures, changed preview and concurrent stock writes never partially undo the chain', async () => {
+      const f = await cascadeFixture('FAIL')
+      let preview = await undoPreview('batches', f.batch.id)
+      const body = { action: 'cascade-void', targetType: 'batches', targetId: f.batch.id, reason: '连锁核对', expectedRevision: preview.revision, planHash: preview.planHash }
+      for (const table of ['inventory_balance', 'production_inventory_state']) {
+        await db.exec('CREATE TRIGGER reject_cascade BEFORE UPDATE ON ' + table + ' FOR EACH ROW EXECUTE FUNCTION reject_production_stock()')
+        const before = await get(), quantities = await balance()
+        const response = await call(body)
+        assert.equal(response.code, 500, JSON.stringify(response.body))
+        assert.deepEqual((await get()).state, before.state); assert.deepEqual(await balance(), quantities)
+        assert.equal((await db.query('SELECT rolled_back_at FROM inventory_transactions WHERE source_hash=$1', [f.receipt.inventoryHash])).rows[0].rolled_back_at, null)
+        await db.exec('DROP TRIGGER reject_cascade ON ' + table)
+      }
+      await db.query('UPDATE inventory_balance SET quantity=quantity+1 WHERE id=$1', [f.stockId])
+      assert.equal((await call(body)).code, 409, 'an old preview must not be silently updated')
+      preview = await undoPreview('batches', f.batch.id)
+      const before = await get()
+      beforeBatch = () => db.query('UPDATE inventory_balance SET quantity=quantity+1 WHERE id=$1', [f.stockId])
+      const response = await call({ ...body, expectedRevision: preview.revision, planHash: preview.planHash })
+      assert.equal(response.code, 409, JSON.stringify(response.body)); assert.deepEqual((await get()).state, before.state)
+      assert.equal((await db.query('SELECT rolled_back_at FROM inventory_transactions WHERE source_hash=$1', [f.receipt.inventoryHash])).rows[0].rolled_back_at, null)
+    })
+    await t.test('missing receipt transactions cannot be treated as already restored', async () => {
+      const f = await cascadeFixture('MISSING')
+      await db.query('DELETE FROM inventory_transactions WHERE source_hash=$1', [f.receipt.inventoryHash])
+      const before = await get(), quantities = await balance()
+      const response = await call({ action: 'undo-preview', targetType: 'batches', targetId: f.batch.id, expectedRevision: before.revision })
+      assert.equal(response.code, 400); assert.match(response.body.error, /流水缺失/)
+      assert.deepEqual((await get()).state, before.state); assert.deepEqual(await balance(), quantities)
+    })
   } finally {
     neonConfig.fetchFunction = previousFetch
     if (previousUrl === undefined) delete process.env.DATABASE_URL; else process.env.DATABASE_URL = previousUrl

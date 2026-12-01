@@ -18,7 +18,7 @@ export function buildProductionWorkbook(ExcelJS, inventory, entryRows = 1000) {
   sheet.columns = [
     { header: '箱号', key: 'carton', width: 22 }, { header: '款式', key: 'style', width: 24 },
     { header: '颜色', key: 'color', width: 28 }, { header: '尺码', key: 'size', width: 14 },
-    { header: '条数', key: 'quantity', width: 14 }, { header: '库存编号', key: 'inventoryId', width: 16 },
+    { header: '条数', key: 'quantity', width: 14 }, { header: '库存编号', key: 'inventoryId', width: 16 }, { header: '备注', key: 'notes', width: 48 },
   ]
   const catalog = workbook.addWorksheet('库存目录', { views: [{ state: 'frozen', ySplit: 1 }] })
   catalog.columns = [{ header: '款式', key: 'style', width: 24 }, { header: '颜色', key: 'color', width: 28 }, { header: '尺码', key: 'size', width: 14 }, { header: '库存编号', key: 'id', width: 16 }, { header: '当前库存合计', key: 'quantity', width: 18 }, { header: '对应记录数', key: 'count', width: 16 }]
@@ -79,6 +79,7 @@ export function buildProductionWorkbook(ExcelJS, inventory, entryRows = 1000) {
     for (const col of ['E']) sheet.getCell(`${col}${r}`).dataValidation = { type: 'whole', operator: 'between', allowBlank: true, formulae: [1, 2147483647], showErrorMessage: true, errorStyle: 'stop', error: '请填写正整数，未使用的行留空。' }
     const idLookup = `VLOOKUP(${exactLookup(excelKey([`B${r}`, `C${r}`, `D${r}`]))},P_SKU_LOOKUP,2,FALSE)`
     sheet.getCell(`F${r}`).value = { formula: `IF(COUNTA(B${r}:D${r})<3,"",IFERROR(IF(${idLookup}>0,${idLookup},""),""))`, result: '' }
+    sheet.getCell(`G${r}`).alignment = { wrapText: true, vertical: 'top' }
     sheet.getCell(`F${r}`).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF1F5F9' } }
   }
   sheet.getCell('F1').note = '随款式、颜色、尺码自动计算。请勿手动修改。上传时会与最新库存再次核对。'
@@ -91,7 +92,7 @@ export function buildProductionWorkbook(ExcelJS, inventory, entryRows = 1000) {
     '修改款式后请重新选择颜色和尺码。Excel不会自动清除旧选择，上传时将拒绝无效组合。',
     '直接填写生产总条数，例如5010015 / Black / M / 750条；不需要填写箱数或每箱条数。箱号可留空，相同款式、颜色、尺码会合计条数。',
     '需要追踪混箱时，同一个箱号分行选择不同尺码，每行填写该尺码的实际条数。',
-    '登记、发货和收货统一按条数追踪；箱号仅作为可选的追溯资料。',
+    '登记、发货和收货统一按条数追踪；箱号仅作为可选的追溯资料。', '备注可写工厂原颜色名称、色差或纸单信息，最多500字。款式、颜色、尺码仍使用标准下拉选项；备注不新建颜色。不同备注会保留各自明细。',
     '上传只读取生产明细页，确认预览后登记；不会因为拼写差异自动新建款式或颜色。',
     '复制粘贴可能绕过Excel下拉限制，因此上传和保存时都会按最新库存再次校验。',
   ]) instructions.addRow([text])
@@ -117,8 +118,8 @@ export function buildProductionSizeWorkbook(ExcelJS, inventory, entryRows = 1000
   const sizes = [...new Set(productionCatalogGroups(inventory.filter(row => isProductionSize(row.size))).map(row => row.size))]
   const order = ['XS', 'S', 'M', 'L', 'XL', 'XXL', 'XXXL', '1X', '2X', '3X', '4X', '5X']
   sizes.sort((a, b) => (order.includes(a) ? order.indexOf(a) : 100) - (order.includes(b) ? order.indexOf(b) : 100) || a.localeCompare(b, undefined, { numeric: true }))
-  sheet.spliceColumns(1, 6)
-  sheet.columns = ['箱号', '款式', '颜色', ...sizes, '总条数'].map((header, i) => ({ header, width: i < 3 ? 24 : 14 }))
+  sheet.spliceColumns(1, 7)
+  sheet.columns = ['箱号', '款式', '颜色', ...sizes, '总条数', '备注'].map((header, i) => ({ header, width: i === sizes.length + 4 ? 48 : i < 3 ? 24 : 14 }))
   for (let r = 2; r <= entryRows + 1; r++) {
     for (let c = 1; c <= 3; c++) sheet.getCell(r, c).numFmt = '@'
     const validation = formula => ({ type: 'list', allowBlank: true, showErrorMessage: true, errorStyle: 'stop', formulae: [formula] })
@@ -138,6 +139,7 @@ export function buildProductionSizeWorkbook(ExcelJS, inventory, entryRows = 1000
     ['例如1X、2X、3X各214条，合计642条。总条数可填写纸单总数用于核对，也可留空由系统合计。'],
     ['只填写该款颜色实际存在的尺码，不生产的尺码留空或0；不存在的组合上传时会提示先建立库存。'],
     ['箱号可留空。纸单若没有标准款号、颜色，请先核对，不能用手写描述代替标准名称。'],
+    ['备注可写工厂原颜色名称或纸单信息，不改变标准颜色；最多500字。'],
     ['上传先预览，确认后登记；生产数量记入危地马拉，迈阿密库存不变。'])
   return workbook
 }

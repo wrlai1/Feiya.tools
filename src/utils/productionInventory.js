@@ -71,6 +71,9 @@ export function parseProductionRows(source, inventory = null, canonical = row =>
     if (!style || !color || !size) fail(`第${rowNumber}行：请选择完整的款式、颜色和尺码`)
     if (!isProductionSize(size)) fail(`第${rowNumber}行：${size} 不是有效尺码，请先核对现有库存的尺码字段`)
     required(style, '款式'); required(color, '颜色'); required(size, '尺码')
+    const notes = text(read(row, ['备注', 'notes', 'note', 'remarks', 'remark', 'observaciones']))
+    if (notes.length > 500) fail(`第${rowNumber}行：备注最多500个字符`)
+    const noteFields = notes ? { notes } : {}
     const rawId = read(row, ['库存编号', 'inventory id', 'inventoryid'])
     let inventoryId = text(rawId) ? whole(rawId, `第${rowNumber}行库存编号`) : null
     if (inventory) {
@@ -91,31 +94,31 @@ export function parseProductionRows(source, inventory = null, canonical = row =>
     if ((!per && !qty) || (!per && count > 1)) fail(`第${index + 2}行：多箱请填写每箱条数，单箱或混箱请填写条数`)
     if (qty && per && qty !== count * per) fail(`第${index + 2}行：条数与箱数 × 每箱条数不一致`)
     if (!inputCarton && per) {
-      const key = JSON.stringify([productionSku({ style, color, size }), per])
+      const key = JSON.stringify([productionSku({ style, color, size }), per, notes])
       const existing = bulk.get(key)
       if (existing) {
         if (existing.inventoryId != null && inventoryId != null && existing.inventoryId !== inventoryId) fail('相同汇总组合的库存编号不一致，请先核对')
         existing.boxes += count; existing.quantity += count * per
       } else {
-        const item = { style, color, size, carton: `汇总装箱-${per}条/箱`, quantity: count * per, boxes: count, unitsPerBox: per, packing: 'bulk', packed: true, ...(inventoryId == null ? {} : { inventoryId }) }
+        const item = { style, color, size, ...noteFields, carton: `汇总装箱-${per}条/箱`, quantity: count * per, boxes: count, unitsPerBox: per, packing: 'bulk', packed: true, ...(inventoryId == null ? {} : { inventoryId }) }
         bulk.set(key, item); result.push(item)
       }
       continue
     }
     if (!inputCarton) {
-      const key = productionSku({ style, color, size }), existing = units.get(key)
+      const key = JSON.stringify([productionSku({ style, color, size }), notes]), existing = units.get(key)
       if (existing) {
         if (existing.inventoryId != null && inventoryId != null && existing.inventoryId !== inventoryId) fail('相同款色码的库存编号不一致，请先核对')
         existing.quantity += qty
       } else {
-        const item = { style, color, size, carton: '按条汇总', quantity: qty, packing: 'units', packed: false, ...(inventoryId == null ? {} : { inventoryId }) }
+        const item = { style, color, size, ...noteFields, carton: '按条汇总', quantity: qty, packing: 'units', packed: false, ...(inventoryId == null ? {} : { inventoryId }) }
         units.set(key, item); result.push(item)
       }
       continue
     }
     if (count > 10000 || result.length + count > 10000) fail('一次最多导入10000条箱内明细')
     for (let n = 0; n < count; n++) {
-      const item = { style, color, size, carton: required(count > 1 ? `${carton}-${n + 1}` : carton, '箱号'), quantity: per || qty, ...(inventoryId == null ? {} : { inventoryId }), packed: !carton.startsWith('未装箱-') }
+      const item = { style, color, size, ...noteFields, carton: required(count > 1 ? `${carton}-${n + 1}` : carton, '箱号'), quantity: per || qty, ...(inventoryId == null ? {} : { inventoryId }), packed: !carton.startsWith('未装箱-') }
       const key = JSON.stringify([item.carton.toUpperCase(), productionSku(item)])
       if (seen.has(key)) fail(`箱号 ${item.carton} 的相同款式、颜色、尺码重复，请合并数量`)
       seen.add(key); result.push(item)
@@ -136,12 +139,13 @@ export function expandProductionSizeRows(source, inventory = []) {
     if (!sizes.length) return [row]
     const prefix = `第${Number.isInteger(row.__rowNum__) ? row.__rowNum__ + 1 : index + 2}行：`
     const fields = Object.keys(row).filter(key => key !== '__rowNum__' && !sizes.includes(key))
-    if (fields.some(key => !inputFields.includes(text(key).toLowerCase()))) fail(prefix + '存在无法识别的列，请使用横向尺码模板')
+    const noteNames = ['备注', 'notes', 'note', 'remarks', 'remark', 'observaciones']
+    if (fields.some(key => ![...inputFields, ...noteNames].includes(text(key).toLowerCase()))) fail(prefix + '存在无法识别的列，请使用横向尺码模板')
     if (new Set(sizes.map(sizeName)).size !== sizes.length) fail(prefix + '尺码列重复（例如1X与1XL），请只保留一列')
     if (Object.values(row).every(value => !text(value))) return []
     const get = names => { const keys = fields.filter(key => names.includes(text(key).toLowerCase())); if (keys.length > 1) fail(prefix + '存在重复列'); return keys.length ? row[keys[0]] : '' }
     if (text(get(['尺码', 'size'])) || text(get(['箱数', 'boxes'])) || text(get(['每箱条数', 'units per box'])) || text(get(['库存编号', 'inventory id', 'inventoryid']))) fail(prefix + '横向尺码表只填各尺码条数，不要混填尺码、箱数或库存编号')
-    const base = { style: get(['款式', '款号', 'style']), color: get(['颜色', 'color']), carton: get(['箱号', 'carton']) }
+    const base = { style: get(['款式', '款号', 'style']), color: get(['颜色', 'color']), carton: get(['箱号', 'carton']), notes: get(noteNames) }
     const rows = sizes.filter(key => text(row[key]) && !(['number', 'string'].includes(typeof row[key]) && Number(row[key]) === 0)).map(key => ({ ...base, size: sizeName(key), quantity: whole(row[key], prefix + key + '条数'), __rowNum__: Number.isInteger(row.__rowNum__) ? row.__rowNum__ : index + 1 }))
     if (!rows.length) fail(prefix + '请填写至少一个尺码的正整数条数')
     const total = get(['总条数', '合计', 'total', '条数', 'quantity']), sum = rows.reduce((s, r) => s + r.quantity, 0)
@@ -179,6 +183,62 @@ export function pendingShipment(state, shipment) {
     return { ...line, received, lost, pending: line.quantity - received - lost }
   })
 }
+export function productionUndoTargets(state, type, id) {
+  if (!['batches', 'shipments', 'receipts', 'adjustments'].includes(type)) fail('此操作不支持连锁撤销')
+  const root = state[type].find(e => e.id === id && !e.voided)
+  if (!root) fail('原记录不存在或已经撤销')
+  const selected = new Map(), add = (kind, entry) => { if (!entry.voided) selected.set(`${kind}:${entry.id}`, { type: kind, entry }) }
+  if (type === 'batches' || type === 'adjustments' && !root.shipmentId) {
+    const ids = new Set(type === 'batches' ? root.rows.map(r => r.id) : [root.lotId])
+    for (const shipment of state.shipments) if (shipment.lines.some(l => ids.has(l.lotId))) add('shipments', shipment)
+    for (const adjustment of state.adjustments) if (!adjustment.shipmentId && ids.has(adjustment.lotId) &&
+      (type === 'batches' || state.adjustments.indexOf(adjustment) >= state.adjustments.indexOf(root))) add('adjustments', adjustment)
+  }
+  add(type, root)
+  const ships = new Set([...selected.values()].filter(t => t.type === 'shipments').map(t => t.entry.id))
+  for (const receipt of state.receipts) if (ships.has(receipt.shipmentId)) add('receipts', receipt)
+  for (const adjustment of state.adjustments) if (ships.has(adjustment.shipmentId)) add('adjustments', adjustment)
+  const rank = { receipts: 0, adjustments: 1, shipments: 2, batches: 3 }
+  return [...selected.values()].sort((a, b) => rank[a.type] - rank[b.type] || b.entry.at.localeCompare(a.entry.at))
+}
+export function productionUndoStockRows(state, inventory, targets, links = [], canonical = row => row) {
+  const rows = new Map(), receipts = targets.filter(t => t.type === 'receipts')
+  for (const { entry } of receipts) {
+    const link = links.find(l => l.receiptId === entry.id)
+    if (!link || link.status === 'missing') fail(`收货单 ${entry.reference} 的入库流水缺失，不能自动撤销，请先核对`)
+    if (link.status === 'rolled_back') continue
+    for (const line of entry.lines) {
+      const stock = inventory.find(r => r.id === line.target?.id)
+      if (!stock || productionSku(canonical(stock)) !== productionSku(canonical(line.target))) fail(`收货单 ${entry.reference} 的原入库行已变化，请先核对`)
+      if (!rows.has(stock.id)) rows.set(stock.id, { id: stock.id, style: stock.style, color: stock.color, size: stock.size, before: Number(stock.quantity), delta: 0 })
+      rows.get(stock.id).delta -= line.quantity
+    }
+  }
+  return [...rows.values()].map(row => {
+    const after = row.before + row.delta
+    if (!Number.isSafeInteger(after) || after < -2147483648 || after > 2147483647) fail('撤销后的库存条数超出系统范围')
+    return { ...row, after }
+  })
+}
+export function applyProductionCascade(state, body, user, id = crypto.randomUUID(), now = new Date().toISOString()) {
+  const reason = text(body.reason)
+  if (!reason || reason.length > 500) fail('请填写连锁撤销原因，最多500个字符')
+  const targets = productionUndoTargets(state, body.targetType, body.targetId), next = structuredClone(state)
+  next.corrections ||= []
+  for (const [index, target] of targets.entries()) {
+    const entry = next[target.type].find(e => e.id === target.entry.id), before = structuredClone(entry)
+    const root = target.type === body.targetType && entry.id === body.targetId
+    const meta = { id: `${id}:${index}`, cascadeId: id, reference: entry.reference || '', at: now, date: productionDay(new Date(now)), by: user, reason,
+      ...(root && body.requestId ? { requestId: body.requestId, commandHash: body.commandHash } : {}) }
+    entry.voided = { id: meta.id, cascadeId: id, at: now, by: user, reason }
+    next.corrections.push({ ...meta, operation: 'cascade-void', targetType: target.type, targetId: entry.id, before, after: structuredClone(entry) })
+  }
+  if (productionLots(next).some(l => l.guatemala < 0 || l.guatemala > 2147483647)) fail('连锁撤销后危地马拉库存超出范围，请核对关联调整')
+  if (next.shipments.filter(s => !s.voided).some(s => pendingShipment(next, s).some(l => l.pending < 0))) fail('连锁撤销后在途数量不足')
+  const ids = targets.flatMap(t => t.type === 'batches' ? t.entry.rows.map(r => r.id) : t.type === 'adjustments' ? [t.entry.lotId] : (t.entry.lines || []).map(l => l.lotId))
+  validateProductionTimeline(next, ids)
+  return next
+}
 function validateProductionTimeline(state, ids) {
   const selected = new Set(ids)
   for (const batch of state.batches.filter(b => !b.voided)) for (const lot of batch.rows.filter(l => selected.has(l.id))) {
@@ -195,6 +255,7 @@ function validateProductionTimeline(state, ids) {
 }
 export function applyProductionAction(state, body, user, id = crypto.randomUUID(), now = new Date().toISOString(), catalog = null) {
   if (!body || typeof body !== 'object' || Array.isArray(body)) fail('操作格式无效')
+  if (body.action === 'cascade-void') return applyProductionCascade(state, body, user, id, now)
   const next = structuredClone(state)
   const reference = ['import', 'edit-batch', 'ship', 'receive'].includes(body.action) ? required(body.reference, '单号') : ''
   const meta = { id, reference, at: now, by: user, date: text(body.date) || productionDay(new Date(now)), reason: text(body.reason), ...(body.requestId ? { requestId: body.requestId, commandHash: body.commandHash } : {}) }
