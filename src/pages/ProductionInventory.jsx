@@ -2,9 +2,9 @@ import React, { useEffect, useMemo, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { Boxes, Download, Upload, Truck, RefreshCw, X, Search, PackageCheck, Plus, MapPin } from 'lucide-react'
 import { buildShippingWorkbook, parseShippingRows, shippingRowsFromWorkbook } from '../utils/productionShippingExcel.js'
-import { buildProductionWorkbook, buildProductionSizeWorkbook, productionRowsFromWorkbook } from '../utils/productionInventoryExcel.js'
+import { buildProductionWorkbook, productionRowsFromWorkbook } from '../utils/productionInventoryExcel.js'
 import { fetchProductionInventory, saveProductionInventory } from '../utils/api.js'
-import { applyProductionAction, emptyProductionState, parseProductionRows, pendingShipment, productionLots, productionReport, productionSku, productionDay, productionFingerprint, productionCatalogGroups } from '../utils/productionInventory.js'
+import { applyProductionAction, emptyProductionState, parseProductionRows, pendingShipment, productionLots, productionReport, productionSku, productionDay, productionFingerprint, productionCatalogGroups, isProductionSize } from '../utils/productionInventory.js'
 
 const fmt = value => value == null ? '待核对' : Number(value).toLocaleString()
 const input = 'w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm outline-none focus:border-emerald-600'
@@ -36,8 +36,8 @@ export default function ProductionInventory() {
   const [requestId, setRequestId] = useState(''), [stale, setStale] = useState(false)
   const [shippingSource, setShippingSource] = useState(null)
   const [confirmDuplicate, setConfirmDuplicate] = useState(false)
-  const [entryMode, setEntryMode] = useState('sizes')
-  const sizeColumns = [...new Set((data?.inventory || []).map(row => String(row.size).trim().toUpperCase().replace(/^([1-5])XL$/, '$1X')))]
+  const [entryMode, setEntryMode] = useState('rows')
+  const sizeColumns = [...new Set((data?.inventory || []).filter(row => isProductionSize(row.size)).map(row => String(row.size).trim().toUpperCase().replace(/^([1-5])XL$/, '$1X')))]
   const blankSizeRow = () => ({ 箱号: '', 款式: '', 颜色: '', ...Object.fromEntries(sizeColumns.map(size => [size, ''])), 总条数: '' })
   const entryFields = Object.keys(entryMode === 'sizes' ? blankSizeRow() : blankRow())
   const [source, setSource] = useState([blankRow()]), [preview, setPreview] = useState([]), [formError, setFormError] = useState('')
@@ -49,7 +49,7 @@ export default function ProductionInventory() {
   const unresolved = catalogGroups.filter(group => !group.reviewed).length
   const rows = (data?.report || []).filter(row => `${row.style} ${row.color} ${row.size}`.toLowerCase().includes(query.trim().toLowerCase()))
   const totals = (data?.report || []).reduce((s, row) => { for (const key of ['produced', 'guatemala', 'transit', 'received', 'sent']) s[key] = (s[key] || 0) + row[key]; if (row.miami != null && !row.quantityUnverified && !row.hasNegativeBalance) { s.miami = (s.miami || 0) + row.miami; } if (row.total != null) s.total += row.total; else s.unmapped++; return s }, { miami: 0, total: 0, unmapped: 0 })
-  const open = (type, extra = {}) => { const operationId = crypto.randomUUID(); setRequestId(operationId); setFormError(''); setReference(type === 'import' ? `GT-${today().replaceAll('-', '')}-${operationId.replaceAll('-', '').slice(0, 12).toUpperCase()}` : ''); setDate(today()); setQuantities({}); setReason(''); setConfirmSameSku(false); setTargetId(extra.group?.target?.id || extra.row?.target?.id || ''); setEntryMode(type === 'import' ? 'sizes' : 'rows'); setSource([type === 'import' ? blankSizeRow() : blankRow()]); setPreview([]); setShippingSource(null); setConfirmDuplicate(false); if (type === 'edit-batch') { const original = extra.version || extra.batch; setReference(original.reference); setDate(original.date); setSource(batchSource(original.rows)); setPreview(original.rows) } setModal({ type, ...extra }) }
+  const open = (type, extra = {}) => { const operationId = crypto.randomUUID(); setRequestId(operationId); setFormError(''); setReference(type === 'import' ? `GT-${today().replaceAll('-', '')}-${operationId.replaceAll('-', '').slice(0, 12).toUpperCase()}` : ''); setDate(today()); setQuantities({}); setReason(''); setConfirmSameSku(false); setTargetId(extra.group?.target?.id || extra.row?.target?.id || ''); setEntryMode('rows'); setSource([blankRow()]); setPreview([]); setShippingSource(null); setConfirmDuplicate(false); if (type === 'edit-batch') { const original = extra.version || extra.batch; setReference(original.reference); setDate(original.date); setSource(batchSource(original.rows)); setPreview(original.rows) } setModal({ type, ...extra }) }
   const save = async body => {
     if (stale) { setFormError('页面数据尚未刷新，请先刷新后再保存。'); return }
     setBusy(true); setSavePhase('saving'); setFormError(''); setNotice('')
@@ -91,12 +91,13 @@ export default function ProductionInventory() {
     try {
       const { default: ExcelJS } = await import('exceljs')
       const inventory = demo ? data?.inventory : (await fetchProductionInventory()).inventory
-      const workbook = modal?.type === 'import' && entryMode === 'rows' ? buildProductionWorkbook(ExcelJS, inventory) : buildProductionSizeWorkbook(ExcelJS, inventory)
+      const workbook = buildProductionWorkbook(ExcelJS, inventory)
       const blob = new Blob([await workbook.xlsx.writeBuffer()], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' })
       const url = URL.createObjectURL(blob), link = document.createElement('a')
       link.href = url; link.download = '生产库存导入模板.xlsx'
       document.body.appendChild(link); link.click(); link.remove()
-      setNotice(`已生成带下拉选项的模板，包含 ${productionCatalogGroups(inventory).length} 个标准组合。请查看下载文件。`)
+      const invalidCount = inventory.filter(row => !isProductionSize(row.size)).length
+      setNotice(`已生成款式→颜色→尺码联动下拉模板。${invalidCount ? '另有' + invalidCount + '条尺码字段异常，已列在“尺码待核对”页；现有库存未修改。' : ''}`)
       setTimeout(() => URL.revokeObjectURL(url), 1000)
     } catch (e) { setError(e.message); if (modal) setFormError(e.message) }
     finally { setBusy(false) }

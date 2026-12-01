@@ -1,6 +1,8 @@
 // Production quantities and movements are independent of the live Miami balance.
 const text = value => String(value ?? '').trim()
 const norm = value => text(value).toUpperCase()
+// Inventory is a source of SKU identities, not proof that arbitrary text is a size.
+export const isProductionSize = value => /^(?:XXS|XS|S|M|L|XL|XXL|XXXL|[1-9]X(?:L)?|[2-5]XS|[2-5]XL|P(?:XS|S|M|L|XL)|OS|OSFA|ONE[ -]?SIZE|TU|UNI|\d{1,3}(?:W|L)?)(?:\s*[/-]\s*(?:XXS|XS|S|M|L|XL|XXL|XXXL|[1-9]X(?:L)?|\d{1,3}(?:W|L)?))?$/.test(norm(value))
 export const productionSku = row => JSON.stringify([norm(row.style), norm(row.color), norm(row.size).replace(/^([1-5])XL$/, '$1X')])
 export const emptyProductionState = () => ({ batches: [], shipments: [], receipts: [], adjustments: [], mappings: {}, mappingHistory: [], catalogResolutions: {}, catalogReviews: [], corrections: [] })
 export const productionDay = (now = new Date()) => new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York', year: 'numeric', month: '2-digit', day: '2-digit' }).format(now)
@@ -67,6 +69,7 @@ export function parseProductionRows(source, inventory = null, canonical = row =>
     let color = text(read(row, ['颜色', 'color']))
     let size = text(read(row, ['尺码', 'size'])).toUpperCase()
     if (!style || !color || !size) fail(`第${rowNumber}行：请选择完整的款式、颜色和尺码`)
+    if (!isProductionSize(size)) fail(`第${rowNumber}行：${size} 不是有效尺码，请先核对现有库存的尺码字段`)
     required(style, '款式'); required(color, '颜色'); required(size, '尺码')
     const rawId = read(row, ['库存编号', 'inventory id', 'inventoryid'])
     let inventoryId = text(rawId) ? whole(rawId, `第${rowNumber}行库存编号`) : null
@@ -124,7 +127,7 @@ export function parseProductionRows(source, inventory = null, canonical = row =>
   return result
 }
 const sizeName = value => norm(value).replace(/^([1-5])XL$/, '$1X')
-const sizeHeader = (value, inventory = []) => /^(XS|S|M|L|XL|XXL|XXXL|[1-5]X|OS|ONE SIZE)$/.test(sizeName(value)) || inventory.some(row => sizeName(row.size) === sizeName(value))
+const sizeHeader = value => isProductionSize(value)
 const inputFields = ['箱号', 'carton', '款式', '款号', 'style', '颜色', 'color', '尺码', 'size', '条数', 'quantity', '库存编号', 'inventory id', 'inventoryid', '总条数', '合计', 'total', '箱数', 'boxes', '每箱条数', 'units per box']
 export function expandProductionSizeRows(source, inventory = []) {
   return source.flatMap((row, index) => {

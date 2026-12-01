@@ -134,3 +134,22 @@ test('horizontal production workbook roundtrips the paper example and checks tot
   book.Sheets['生产明细'] = XLSX.utils.aoa_to_sheet([['款式', '颜色', 'S', 'S'], ['A', 'Black', 10, 20]])
   assert.throws(() => productionRowsFromWorkbook(XLSX, book), /重复列/)
 })
+
+test('dropdown template excludes brand text from sizes and preserves rejected records for review', async () => {
+  const source = [...inventory, { id: 99, style: '0055', color: 'Black', size: 'Lauren & Riley', quantity: 17 }]
+  const before = structuredClone(source), workbook = buildProductionWorkbook(ExcelJS, source, 3)
+  const loaded = new ExcelJS.Workbook(); await loaded.xlsx.load(await workbook.xlsx.writeBuffer())
+  const sheet = loaded.getWorksheet('生产明细')
+  assert.equal(sheet.columnCount, 6)
+  assert.deepEqual(sheet.getRow(1).values.slice(1), ['箱号', '款式', '颜色', '尺码', '条数', '库存编号'])
+  assert.equal(sheet.getCell('D2').dataValidation.type, 'list')
+  assert.equal(loaded.getWorksheet('库存目录').rowCount, inventory.length + 1)
+  const options = loaded.getWorksheet('选项数据')
+  assert.equal(options.getSheetValues().flat(2).includes('Lauren & Riley'), false)
+  assert.equal(loaded.getWorksheet('尺码待核对').getCell('D2').value, 'Lauren & Riley')
+  assert.deepEqual(source, before)
+  assert.throws(() => parseProductionRows([{ style: '0055', color: 'Black', size: 'Lauren & Riley', quantity: 1 }], source), /不是有效尺码/)
+  assert.throws(() => parseProductionRows([{ 款式: '0055', 颜色: 'Black', S: 10, 'Lauren & Riley': 20 }], source), /无法识别/)
+  const wide = buildProductionSizeWorkbook(ExcelJS, source, 2)
+  assert.equal(wide.getWorksheet('生产明细').getRow(1).values.includes('Lauren & Riley'), false)
+})

@@ -411,6 +411,18 @@ test('production API connects confirmed receipts to stock atomically', async t =
       await post({ action: 'restore-batch', targetId: batch.id, reason: '误删恢复' })
       data = await get(); assert.equal(data.report.filter(r => r.style === 'PAPER-FLOW').reduce((s, r) => s + r.guatemala, 0), 740)
     })
+
+    await t.test('brand text in the inventory size field cannot become a production or receiving size', async () => {
+      await db.exec("INSERT INTO inventory_balance(style,color,size,quantity) VALUES('BAD-SIZE','Black','Lauren & Riley',9)")
+      const before = await get(), target = before.inventory.find(r => r.style === 'BAD-SIZE')
+      let response = await call({ action: 'import', reference: 'BAD-SIZE', expectedRevision: before.revision, rows: [{ style: target.style, color: target.color, size: target.size, quantity: 10 }] })
+      assert.equal(response.code, 400); assert.match(response.body.error, /不是有效尺码/)
+      const sku = before.report.find(r => r.style === 'PAPER-FLOW').key
+      response = await call({ action: 'map', sku, targetId: target.id, reason: '测试错误尺码', confirmRemap: true, expectedRevision: before.revision })
+      assert.equal(response.code, 400); assert.match(response.body.error, /尺码字段异常/)
+      assert.deepEqual((await get()).state, before.state)
+      assert.equal((await get()).inventory.find(r => r.id === target.id).quantity, 9)
+    })
   } finally {
     neonConfig.fetchFunction = previousFetch
     if (previousUrl === undefined) delete process.env.DATABASE_URL; else process.env.DATABASE_URL = previousUrl
